@@ -23,6 +23,7 @@ from typing import Any
 
 from django.core.serializers.json import DjangoJSONEncoder
 
+from .. import owners
 from ..conf import settings
 from ..constants import DeliveryStatus
 from ..utils.logging import get_logger
@@ -73,7 +74,9 @@ def queue_event(event: str, payload: dict[str, Any]) -> list[Any]:
         return []
     deliveries = []
     clean = json.loads(json.dumps(payload, cls=DjangoJSONEncoder))
-    for endpoint in WebhookEndpoint.objects.filter(is_active=True):
+    # an event without a known owner is not delivered when owner scoping is on
+    for endpoint in owners.scope(WebhookEndpoint.objects.filter(is_active=True),
+                                 payload.get("owner_key")):
         if not endpoint.wants(event):
             continue
         delivery = WebhookDelivery.objects.create(endpoint=endpoint, event=event, payload=clean)

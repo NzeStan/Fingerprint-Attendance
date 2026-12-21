@@ -7,7 +7,7 @@ from typing import Any
 
 from django.db import transaction
 
-from .. import payloads
+from .. import owners, payloads
 from ..conf import settings
 from ..constants import EventLogType, TemplateSource
 from ..events import emit
@@ -153,7 +153,7 @@ def receive_device_template(device: Any, record: Any) -> Any:
 
     if not settings.ACCEPT_DEVICE_ENROLLMENTS:
         return None
-    enrollee = Enrollee.objects.filter(device_pin=record.pin).first()
+    enrollee = owners.peers(Enrollee.objects.filter(device_pin=record.pin), device).first()
     if enrollee is None:
         reject("template for unknown PIN", "unknown_pin")
         return None

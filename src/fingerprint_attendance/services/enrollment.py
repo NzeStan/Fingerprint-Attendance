@@ -13,7 +13,7 @@ from typing import Any
 
 from django.db import transaction
 
-from .. import payloads
+from .. import owners, payloads
 from ..conf import settings
 from ..constants import OPEN_SESSION_STATUSES, DeviceStatus, SessionStatus, TemplateSource
 from ..crypto import decrypt, encrypt
@@ -37,12 +37,15 @@ STAGED = "staged"
 
 
 def create_agent(name: str, *, algorithm_version: str, by: Any = None,
-                 metadata: dict[str, Any] | None = None) -> tuple[Any, str]:
+                 metadata: dict[str, Any] | None = None,
+                 owner_key: str | None = None) -> tuple[Any, str]:
     """Create an enrollment agent. Returns ``(agent, plain_key)``; the key is shown once."""
     from ..models import EnrollmentAgent
 
+    owner_key = owners.required_owner(owner_key)
     key = f"fpa_{generate_secret(30)}"
     agent = EnrollmentAgent.objects.create(
+        owner_key=owner_key,
         name=name, algorithm_version=normalize_algorithm(algorithm_version) or algorithm_version,
         key_hash=hash_secret(key), key_prefix=key[:12], metadata=metadata or {},
         created_by=by if getattr(by, "pk", None) else None)
@@ -112,6 +115,7 @@ def start_enrollment_session(enrollee: Any, *, device: Any = None, agent: Any = 
 
     if (device is None) == (agent is None):
         raise InvalidInput("choose exactly one target: device or agent")
+    owners.require_same_owner(enrollee, device if device is not None else agent)
     if not enrollee.is_active:
         raise NotAllowed("the enrollee is deactivated", code="enrollee_inactive")
     if settings.ENROLLMENT_REQUIRE_CONSENT and not enrollee.has_consent:

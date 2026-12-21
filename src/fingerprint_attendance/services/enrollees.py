@@ -7,11 +7,12 @@ from typing import Any
 
 from django.db import transaction
 
-from .. import payloads
+from .. import owners, payloads
 from ..conf import import_object, settings
 from ..constants import OPEN_SESSION_STATUSES, SessionStatus
 from ..events import emit
-from ..exceptions import InvalidInput
+from ..exceptions import InvalidInput, PeriodLocked
+from ..locks import LockBook
 from ..pins import generate_pin, validate_pin
 from ..utils.timeutils import now
 from .audit import log_action
@@ -52,10 +53,17 @@ def create_enrollee(employee: Any, *, device_pin: str | None = None,
 
     if Enrollee.objects.filter(employee=employee).exists():
         raise InvalidInput("this employee is already enrolled", code="already_enrolled")
+    owner_key = owners.employee_owner(employee)
+    if owners.enabled() and owner_key is None:
+        raise InvalidInput("the owner of this employee is unknown", code="owner_unresolved")
+    groups = list(groups)
+    if groups:
+        owners.require_same_owner(Enrollee(owner_key=owner_key), *groups)
     with transaction.atomic():
-        pin = validate_pin(device_pin if device_pin else generate_pin(employee))
+        pin = validate_pin(device_pin if device_pin else generate_pin(employee),
+                           owner_key=owner_key)
         enrollee = Enrollee.objects.create(
-            employee=employee, device_pin=pin,
+            employee=employee, device_pin=pin, owner_key=owner_key,
             display_name=(display_name if display_name is not None
                           else employee_display_name(employee))[:64],
             privilege=privilege, metadata=metadata or {})
@@ -77,6 +85,9 @@ def update_enrollee(enrollee: Any, *, by: Any = None, groups: Iterable[Any] | No
     unknown = set(changes) - allowed
     if unknown:
         raise InvalidInput(f"cannot update {sorted(unknown)}")
+    if groups is not None:
+        groups = list(groups)
+        owners.require_same_owner(enrollee, *groups)
     resync = False
     with transaction.atomic():
         if "device_pin" in changes and changes["device_pin"] != enrollee.device_pin:
@@ -144,7 +155,13 @@ def activate_enrollee(enrollee: Any, *, by: Any = None) -> Any:
 
 def delete_enrollee(enrollee: Any, *, by: Any = None) -> None:
     """Delete the enrollee and their templates; device deletes are queued first (see the
-    ``pre_delete`` receiver, which also covers ORM/cascade deletes)."""
+    ``pre_delete`` receiver, which also covers ORM/cascade deletes). Refused while the person
+    has attendance in a locked period, because that would be deleted too."""
+    for start, end in LockBook().ranges(enrollee.owner_key):
+        if enrollee.attendance_days.filter(work_date__range=(start, end)).exists():
+            raise PeriodLocked("the person has attendance in a locked period; deactivate them "
+                               "instead", details={"start_date": start.isoformat(),
+                                                   "end_date": end.isoformat()})
     log_action("enrollee.delete", actor=by, obj=enrollee,
                metadata={"device_pin": enrollee.device_pin})
     enrollee._fpa_deleted_by = by
@@ -167,7 +184,8 @@ def _retire_pin(pin: str, enrollee: Any) -> None:
 
     if settings.PIN_REUSE_ALLOWED:
         return
-    RetiredPin.objects.get_or_create(pin=pin, defaults={"enrollee_uuid": enrollee.uuid})
+    RetiredPin.objects.get_or_create(pin=pin, owner_key=enrollee.owner_key,
+                                     defaults={"enrollee_uuid": enrollee.uuid})
 
 
 def cancel_open_sessions(enrollee: Any, *, reason: str) -> int:
@@ -187,7 +205,8 @@ def link_unknown_punches(enrollee: Any) -> int:
     from ..models import Punch
     from ..processing.boundaries import get_day_boundary
 
-    qs = Punch.objects.filter(raw_pin=enrollee.device_pin, enrollee__isnull=True)
+    qs = owners.peers(Punch.objects.filter(raw_pin=enrollee.device_pin, enrollee__isnull=True),
+                      enrollee)
     # never attach punches from before a previous holder's time if PINs are reused
     if enrollee.created_at and settings.PIN_REUSE_ALLOWED:
         qs = qs.filter(punched_at__gte=enrollee.created_at)

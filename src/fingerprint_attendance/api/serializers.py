@@ -13,11 +13,12 @@ from typing import Any
 
 from rest_framework import serializers
 
-from .. import models
+from .. import models, owners
 from ..adms.commands import command_registry
 from ..conf import get_employee_model, settings
 from ..constants import FINGER_NAMES
-from ..registry import punch_sources, punch_states
+from ..models.abstract import OwnedModel
+from ..registry import adjustment_types, punch_sources, punch_states
 
 
 class UUIDRelated(serializers.SlugRelatedField):
@@ -25,20 +26,105 @@ class UUIDRelated(serializers.SlugRelatedField):
         kwargs.setdefault("slug_field", "uuid")
         super().__init__(**kwargs)
 
+    def get_queryset(self) -> Any:
+        # without a request in the context nothing matches while owner scoping is on
+        return owners.scope_request(super().get_queryset(), self.context.get("request"))
 
-class DeviceGroupSerializer(serializers.ModelSerializer):
+
+class OwnedSerializerMixin:
+    """Owner scoping for serializers: shows ``owner_key``, sets it on new records, and refuses
+    to mix owners. Invisible while ``OWNER_RESOLVER`` is unset."""
+
+    #: new records take the caller's owner; callers who see all owners must say which
+    owner_writable = False
+    #: ``name`` must be unique within one owner
+    unique_name = False
+
+    def get_fields(self) -> dict[str, Any]:
+        fields: dict[str, Any] = super().get_fields()  # type: ignore[misc]
+        if owners.enabled():
+            caller = owners.request_owner(self.context.get("request"))  # type: ignore[attr-defined]
+            writable = self.owner_writable and caller is owners.ALL_OWNERS
+            fields["owner_key"] = serializers.CharField(
+                max_length=owners.OWNER_KEY_MAX, required=False) if writable \
+                else serializers.CharField(read_only=True)
+        return fields
+
+    def run_validation(self, data: Any = serializers.empty) -> Any:
+        value = super().run_validation(data)  # type: ignore[misc]
+        if isinstance(value, dict):
+            if owners.enabled():
+                self._check_owner(value)
+            if self.unique_name and "name" in value:
+                self._check_name(value)
+        return value
+
+    def _check_owner(self, value: dict[str, Any]) -> None:
+        related = [v for v in value.values() if isinstance(v, OwnedModel)]
+        related += [v for items in value.values() if isinstance(items, list) for v in items
+                    if isinstance(v, OwnedModel)]
+        instance = getattr(self, "instance", None)
+        if isinstance(instance, OwnedModel):
+            related.append(instance)
+        keys = {v.owner_key for v in related}
+        if len(keys) > 1:
+            raise serializers.ValidationError("the records belong to different owners")
+        given = value.pop("owner_key", None)
+        if not self.owner_writable or instance is not None:
+            return
+        caller = owners.request_owner(self.context.get("request"))  # type: ignore[attr-defined]
+        key = caller if caller is not owners.ALL_OWNERS else given or next(iter(keys), None)
+        if not key:
+            raise serializers.ValidationError({"owner_key": ["This field is required."]})
+        if keys and key not in keys:
+            raise serializers.ValidationError("the records belong to different owners")
+        value["owner_key"] = key
+
+    def _check_name(self, value: dict[str, Any]) -> None:
+        model = self.Meta.model  # type: ignore[attr-defined]
+        instance = getattr(self, "instance", None)
+        clash = model.objects.filter(name=value["name"])
+        if owners.enabled():
+            clash = clash.filter(owner_key=instance.owner_key if instance is not None
+                                 else value.get("owner_key"))
+        if instance is not None:
+            clash = clash.exclude(pk=instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError({"name": [
+                f"{model._meta.verbose_name} with this name already exists."]})
+
+
+def _valid_timezone(value: str) -> str:
+    if value:
+        from ..utils.timeutils import get_zone
+
+        try:
+            get_zone(value)
+        except Exception:
+            raise serializers.ValidationError("invalid IANA timezone") from None
+    return value
+
+
+class DeviceGroupSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
+    unique_name = True
     id = serializers.UUIDField(source="uuid", read_only=True)
     device_count = serializers.IntegerField(read_only=True, required=False)
     enrollee_count = serializers.IntegerField(read_only=True, required=False)
 
     class Meta:
         model = models.DeviceGroup
-        fields = ["id", "name", "description", "metadata", "device_count", "enrollee_count",
+        fields = ["id", "name", "description", "timezone", "metadata", "device_count",
+                  "enrollee_count",
                   "created_at", "updated_at"]
         read_only_fields = ["created_at", "updated_at"]
 
+    def validate_timezone(self, value: str) -> str:
+        return _valid_timezone(value)
 
-class DeviceSerializer(serializers.ModelSerializer):
+
+class DeviceSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
     id = serializers.UUIDField(source="uuid", read_only=True)
     groups = UUIDRelated(many=True, queryset=models.DeviceGroup.objects.all(), required=False)
     is_online = serializers.BooleanField(read_only=True)
@@ -65,14 +151,7 @@ class DeviceSerializer(serializers.ModelSerializer):
         ]
 
     def validate_timezone(self, value: str) -> str:
-        if value:
-            from ..utils.timeutils import get_zone
-
-            try:
-                get_zone(value)
-            except Exception:
-                raise serializers.ValidationError("invalid IANA timezone") from None
-        return value
+        return _valid_timezone(value)
 
 
 class DeviceCreateSerializer(DeviceSerializer):
@@ -94,12 +173,17 @@ class EmployeeField(serializers.Field):
         model = get_employee_model()
         field = settings.EMPLOYEE_LOOKUP_FIELD
         try:
-            return model._default_manager.get(**{field: data})
+            employee = model._default_manager.get(**{field: data})
         except (model.DoesNotExist, ValueError, TypeError):
             raise serializers.ValidationError("employee not found") from None
+        caller = owners.request_owner(self.context.get("request"))
+        if caller is not owners.ALL_OWNERS and (
+                caller is None or owners.employee_owner(employee) != caller):
+            raise serializers.ValidationError("employee not found")
+        return employee
 
 
-class EnrolleeSerializer(serializers.ModelSerializer):
+class EnrolleeSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
     id = serializers.UUIDField(source="uuid", read_only=True)
     employee = EmployeeField()
     employee_name = serializers.SerializerMethodField()
@@ -280,7 +364,7 @@ class SendCommandSerializer(serializers.Serializer):
         self.fields["command_type"].choices = command_registry.names()  # type: ignore[attr-defined]
 
 
-class PunchSerializer(serializers.ModelSerializer):
+class PunchSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
     id = serializers.UUIDField(source="uuid", read_only=True)
     sequence = serializers.IntegerField(source="pk", read_only=True)
     enrollee = UUIDRelated(read_only=True)
@@ -344,7 +428,7 @@ class PunchAdjustmentSerializer(serializers.ModelSerializer):
         read_only_fields = ["created_at"]
 
 
-class AttendanceDaySerializer(serializers.ModelSerializer):
+class AttendanceDaySerializer(OwnedSerializerMixin, serializers.ModelSerializer):
     id = serializers.UUIDField(source="uuid", read_only=True)
     enrollee = UUIDRelated(read_only=True)
     worked_seconds = serializers.SerializerMethodField()
@@ -354,11 +438,149 @@ class AttendanceDaySerializer(serializers.ModelSerializer):
         fields = ["id", "enrollee", "work_date", "first_in", "last_out", "worked_duration",
                   "worked_seconds", "punch_count", "status", "statuses", "day_type",
                   "day_label", "is_paid", "expected_shift", "computed_at", "processor_version",
-                  "extra"]
+                  "credit", "worked_minutes", "late_minutes", "early_leave_minutes",
+                  "overtime_minutes", "overtime_rest_day_minutes", "overtime_holiday_minutes",
+                  "origin", "absence_type", "absence_credit", "absence_reference",
+                  "policy_version", "extra"]
         read_only_fields = fields
 
     def get_worked_seconds(self, obj: Any) -> float | None:
         return obj.worked_duration.total_seconds() if obj.worked_duration is not None else None
+
+
+class AttendanceAdjustmentSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    """Give ``enrollee`` (id) or ``employee`` (``EMPLOYEE_LOOKUP_FIELD`` value)."""
+
+    id = serializers.UUIDField(source="uuid", read_only=True)
+    enrollee = UUIDRelated(queryset=models.Enrollee.objects.all(), required=False)
+    employee = EmployeeField(required=False, source="enrollee.employee")
+    end_date = serializers.DateField(required=False)
+    adjustment_type = serializers.ChoiceField(choices=[])
+    import_batch = UUIDRelated(read_only=True)
+
+    class Meta:
+        model = models.AttendanceAdjustment
+        fields = ["id", "enrollee", "employee", "start_date", "end_date", "adjustment_type",
+                  "proposed_status", "credit", "clock_in", "clock_out", "is_paid", "reason",
+                  "reference", "evidence_ref", "source", "status", "decided_at",
+                  "decision_note", "import_batch", "metadata", "created_at", "updated_at"]
+        read_only_fields = ["source", "status", "decided_at", "decision_note", "created_at",
+                            "updated_at"]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.fields["adjustment_type"].choices = adjustment_types.keys()  # type: ignore[attr-defined]
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        enrollee = attrs.get("enrollee")
+        if isinstance(enrollee, dict):  # the employee field writes enrollee.employee
+            employee = enrollee["employee"]
+            attrs["enrollee"] = models.Enrollee.objects.filter(employee=employee).first()
+            if attrs["enrollee"] is None:
+                raise serializers.ValidationError({"employee": ["employee is not enrolled"]})
+        elif enrollee is None:
+            raise serializers.ValidationError({"enrollee": ["give enrollee or employee"]})
+        return attrs
+
+    def create(self, validated: dict[str, Any]) -> Any:
+        from ..services import create_adjustment
+
+        request = self.context.get("request")
+        validated.pop("owner_key", None)
+        return create_adjustment(validated.pop("enrollee"), source="api",
+                                 by=getattr(request, "user", None), **validated)
+
+
+class DecisionSerializer(serializers.Serializer):
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class AttendancePolicySerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
+    id = serializers.UUIDField(source="uuid", read_only=True)
+
+    class Meta:
+        model = models.AttendancePolicy
+        fields = ["id", "name", "scope", "target", "version", "effective_from",
+                  "grace_in_minutes", "grace_out_minutes", "round_in_minutes", "round_in_mode",
+                  "round_out_minutes", "round_out_mode", "unpaid_break_minutes",
+                  "paid_break_minutes", "break_after_minutes", "standard_minutes",
+                  "overtime_after_minutes", "credit_rules", "credit_non_working_days",
+                  "custom_rule", "metadata", "created_at"]
+        read_only_fields = ["version", "created_at"]
+
+    def create(self, validated: dict[str, Any]) -> Any:
+        from ..services import create_policy
+
+        request = self.context.get("request")
+        return create_policy(validated.pop("name"), by=getattr(request, "user", None),
+                             **validated)
+
+
+class AttendancePeriodSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
+    id = serializers.UUIDField(source="uuid", read_only=True)
+
+    class Meta:
+        model = models.AttendancePeriod
+        fields = ["id", "name", "start_date", "end_date", "status", "locked_at", "unlocked_at",
+                  "note", "metadata", "created_at"]
+        read_only_fields = ["status", "locked_at", "unlocked_at", "created_at"]
+
+    def create(self, validated: dict[str, Any]) -> Any:
+        from ..services import lock_period
+
+        request = self.context.get("request")
+        return lock_period(validated.pop("start_date"), validated.pop("end_date"),
+                           by=getattr(request, "user", None), **validated)
+
+
+class UnlockSerializer(DecisionSerializer):
+    recompute = serializers.BooleanField(required=False, default=False)
+
+
+class AttendanceImportSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
+    id = serializers.UUIDField(source="uuid", read_only=True)
+    file = serializers.FileField(write_only=True)
+    accepted_count = serializers.SerializerMethodField()
+    rejected_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = models.AttendanceImport
+        fields = ["id", "kind", "file", "filename", "file_format", "status", "accepted_count",
+                  "rejected_count", "accepted", "rejected", "committed_at", "created_at"]
+        read_only_fields = ["filename", "file_format", "status", "accepted", "rejected",
+                            "committed_at", "created_at"]
+
+    def get_accepted_count(self, obj: Any) -> int:
+        return len(obj.accepted)
+
+    def get_rejected_count(self, obj: Any) -> int:
+        return len(obj.rejected)
+
+    def validate_file(self, value: Any) -> Any:
+        if value.size > settings.IMPORT_MAX_BYTES:
+            raise serializers.ValidationError(
+                f"the file is larger than {settings.IMPORT_MAX_BYTES} bytes")
+        return value
+
+    def create(self, validated: dict[str, Any]) -> Any:
+        from ..services import preview_import
+
+        upload = validated["file"]
+        request = self.context.get("request")
+        return preview_import(validated["kind"], upload.read(), filename=upload.name or "",
+                              owner_key=validated.get("owner_key"),
+                              by=getattr(request, "user", None))
+
+
+class AttendanceImportListSerializer(AttendanceImportSerializer):
+    """Without the rows, which can be thousands."""
+
+    class Meta(AttendanceImportSerializer.Meta):
+        fields = [f for f in AttendanceImportSerializer.Meta.fields
+                  if f not in ("accepted", "rejected", "file")]
 
 
 class RecomputeSerializer(serializers.Serializer):
@@ -374,7 +596,8 @@ class RecomputeSerializer(serializers.Serializer):
         return attrs
 
 
-class HolidaySerializer(serializers.ModelSerializer):
+class HolidaySerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
     id = serializers.UUIDField(source="uuid", read_only=True)
     device_group = UUIDRelated(queryset=models.DeviceGroup.objects.all(), required=False,
                                allow_null=True)
@@ -399,7 +622,9 @@ class HolidaySerializer(serializers.ModelSerializer):
         return attrs
 
 
-class WorkScheduleSerializer(serializers.ModelSerializer):
+class WorkScheduleSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
+    unique_name = True
     id = serializers.UUIDField(source="uuid", read_only=True)
 
     class Meta:
@@ -410,7 +635,8 @@ class WorkScheduleSerializer(serializers.ModelSerializer):
         read_only_fields = ["crosses_midnight", "created_at", "updated_at"]
 
 
-class ShiftAssignmentSerializer(serializers.ModelSerializer):
+class ShiftAssignmentSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
     id = serializers.UUIDField(source="uuid", read_only=True)
     schedule = UUIDRelated(queryset=models.WorkSchedule.objects.all())
     enrollee = UUIDRelated(queryset=models.Enrollee.objects.all(), required=False,
@@ -430,7 +656,8 @@ class ShiftAssignmentSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class WebhookEndpointSerializer(serializers.ModelSerializer):
+class WebhookEndpointSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
     id = serializers.UUIDField(source="uuid", read_only=True)
     secret = serializers.CharField(write_only=True, required=False, allow_blank=True)
     has_secret = serializers.SerializerMethodField()
@@ -456,7 +683,8 @@ class WebhookDeliverySerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class EnrollmentAgentSerializer(serializers.ModelSerializer):
+class EnrollmentAgentSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
+    owner_writable = True
     id = serializers.UUIDField(source="uuid", read_only=True)
 
     class Meta:
@@ -466,7 +694,7 @@ class EnrollmentAgentSerializer(serializers.ModelSerializer):
         read_only_fields = ["key_prefix", "last_seen_at", "last_ip", "created_at"]
 
 
-class DeviceEventLogSerializer(serializers.ModelSerializer):
+class DeviceEventLogSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
     device = UUIDRelated(read_only=True)
 
     class Meta:
@@ -476,7 +704,7 @@ class DeviceEventLogSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class AuditLogSerializer(serializers.ModelSerializer):
+class AuditLogSerializer(OwnedSerializerMixin, serializers.ModelSerializer):
     class Meta:
         model = models.AuditLog
         fields = ["id", "actor_repr", "action", "object_type", "object_id", "object_repr",
@@ -510,7 +738,7 @@ class AgentStartSessionSerializer(serializers.Serializer):
     def validate_enrollee(self, value: str) -> Any:
         import uuid as uuid_lib
 
-        qs = models.Enrollee.objects.all()
+        qs = owners.scope_request(models.Enrollee.objects.all(), self.context.get("request"))
         try:
             return qs.get(uuid=uuid_lib.UUID(value))
         except (ValueError, models.Enrollee.DoesNotExist):

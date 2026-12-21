@@ -6,22 +6,24 @@ from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from .. import owners
 from ..conf import settings
 from ..events import emit
 from ..processing.base import get_processor
-from ..processing.boundaries import attendance_zone
 from ..utils.logging import get_logger
 from ..utils.timeutils import now
 
 logger = get_logger(__name__)
 
 
-def process_pairs(pairs: Iterable[tuple[Any, Any]]) -> int:
+def process_pairs(pairs: Iterable[tuple[Any, Any]], *, create_empty: bool = False) -> int:
     processor = get_processor()
     if processor is None:
         return 0
     normalised = [(int(e), d if isinstance(d, date) else date.fromisoformat(str(d)))
                   for e, d in pairs]
+    if create_empty:
+        return processor.process_pairs(normalised, create_empty=True)
     return processor.process_pairs(normalised)
 
 
@@ -37,15 +39,22 @@ def recompute(*, start: date, end: date, enrollee_ids: Iterable[int] | None = No
 
 
 def calendar_changed(start: date, end: date, *, enrollee_ids: Iterable[int] | None = None,
-                     reason: str = "") -> None:
+                     reason: str = "", owner_key: str | None = None) -> None:
     """Tell the package that holidays / leave / schedules changed for a date range.
 
-    Call it from your HR system integration; the DB providers call it automatically.
+    Call it from your HR system integration; the DB providers call it automatically. With
+    owner scoping, pass ``owner_key`` (and no ids) for a change that concerns a whole owner.
     """
+    if enrollee_ids is None and owner_key and owners.enabled():
+        from ..models import Enrollee
+
+        enrollee_ids = Enrollee.objects.filter(owner_key=owner_key).values_list("pk", flat=True)
     ids = sorted({int(i) for i in enrollee_ids}) if enrollee_ids is not None else None
-    emit("calendar_changed", {"start_date": start.isoformat(), "end_date": end.isoformat(),
-                              "enrollee_ids": ids, "reason": reason},
-         start_date=start, end_date=end, enrollee_ids=ids)
+    body = {"start_date": start.isoformat(), "end_date": end.isoformat(),
+            "enrollee_ids": ids, "reason": reason}
+    if owners.enabled():
+        body["owner_key"] = owner_key
+    emit("calendar_changed", body, start_date=start, end_date=end, enrollee_ids=ids)
     if not settings.RECOMPUTE_ON_CALENDAR_CHANGE or not settings.ATTENDANCE_PROCESSOR:
         return
     from ..tasks.backends import enqueue
@@ -62,17 +71,23 @@ def generate_absences(day: date | None = None, *, force: bool = False) -> int:
     processor = get_processor()
     if processor is None or not settings.ABSENCE_GENERATION_ENABLED:
         return 0
-    zone = attendance_zone()
-    local_now = now().astimezone(zone)
-    if day is None:
-        day = local_now.date() - timedelta(days=1)
-    cutoff = datetime.combine(day, settings.ABSENCE_CUTOFF_TIME, tzinfo=zone)
-    if not force and local_now < cutoff:
-        logger.info("Not generating absences for %s before the cut-off", day)
-        return 0
-    day_end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=zone)
+    current = now()
     count = 0
-    for enrollee in Enrollee.objects.filter(is_active=True, created_at__lt=day_end):
-        if processor.process_day(enrollee, day, create_empty=True) is not None:
-            count += 1
+    early = False
+    processor.begin_batch()
+    for enrollee in Enrollee.objects.filter(is_active=True):
+        zone = processor.zone_for(enrollee)
+        local_now = current.astimezone(zone)
+        work_date = day or local_now.date() - timedelta(days=1)
+        if not force and local_now < datetime.combine(work_date, settings.ABSENCE_CUTOFF_TIME,
+                                                      tzinfo=zone):
+            early = True
+            continue
+        day_end = datetime.combine(work_date + timedelta(days=1), datetime.min.time(),
+                                   tzinfo=zone)
+        if enrollee.created_at >= day_end:
+            continue
+        count += len(processor.process_days(enrollee, [work_date], create_empty=True))
+    if early:
+        logger.info("Not generating absences before the cut-off (%s)", day or "yesterday")
     return count

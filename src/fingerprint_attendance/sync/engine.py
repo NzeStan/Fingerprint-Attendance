@@ -15,7 +15,7 @@ from typing import Any
 
 from django.db import transaction
 
-from .. import payloads
+from .. import owners, payloads
 from ..conf import settings
 from ..constants import OPEN_COMMAND_STATUSES, SyncStatus
 from ..events import emit
@@ -155,6 +155,10 @@ def _sync_to_device(enrollee: Any, device: Any, templates: list[Any], *, force: 
                     created_by: Any = None) -> tuple[int, bool]:
     from ..services.commands import cancel_pending
 
+    if not owners.same_owner(device, enrollee):
+        logger.warning("not syncing enrollee %s to device %s: different owners", enrollee.uuid,
+                       device.serial_number)
+        return 0, False
     record = _record(device, enrollee)
     chosen = choose_templates(device, templates)
     valid_templates = [t for t in templates if t.is_valid]
@@ -260,10 +264,14 @@ def remove_enrollee_from_devices(enrollee: Any, *, reason: str = "", everywhere:
         seen.add(record.device_id)
         if record.status == SyncStatus.OUT_OF_SCOPE and not record.user_synced:
             continue
+        if owners.enabled() and record.device.owner_key and enrollee.owner_key \
+                and not owners.same_owner(record.device, enrollee):
+            continue  # already removed when the device changed owner; the PIN may be reused
         _delete_user_on(record.device, enrollee, record, reason=reason, created_by=created_by)
         count += 1
     if everywhere:
-        for device in Device.objects.filter(status=DeviceStatus.ACTIVE).exclude(pk__in=seen):
+        others = Device.objects.filter(status=DeviceStatus.ACTIVE).exclude(pk__in=seen)
+        for device in owners.peers(others, enrollee):
             record = _record(device, enrollee)
             _delete_user_on(device, enrollee, record, reason=reason, created_by=created_by)
             count += 1
@@ -475,7 +483,7 @@ def sync_status_for_device(device: Any) -> dict[str, Any]:
 
     from ..models import DeviceEnrolleeSync
 
-    records = DeviceEnrolleeSync.objects.filter(device=device)
+    records = owners.peers(DeviceEnrolleeSync.objects.filter(device=device), device)
     counts = dict(records.values_list("status").annotate(n=Count("id")))
     in_scope = get_sync_strategy().enrollees_for(device).count()
     return {

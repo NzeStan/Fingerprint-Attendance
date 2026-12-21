@@ -39,8 +39,13 @@ def incomplete(ctx: StatusContext) -> str | None:
     return "incomplete" if len(ctx.punches) == 1 else None
 
 
+def _partly_absent(ctx: StatusContext) -> bool:
+    """With an approved part-day absence, arriving late or leaving early is expected."""
+    return bool(ctx.day_info.metadata.get("source") == "absence_provider")
+
+
 def late(ctx: StatusContext) -> str | None:
-    if ctx.shift is None or ctx.first_in is None:
+    if ctx.shift is None or ctx.first_in is None or _partly_absent(ctx):
         return None
     expected = ctx.shift.start_datetime(ctx.work_date, ctx.zone) + ctx.shift.grace_in
     if ctx.first_in > expected:
@@ -51,7 +56,7 @@ def late(ctx: StatusContext) -> str | None:
 
 
 def early_leave(ctx: StatusContext) -> str | None:
-    if ctx.shift is None or ctx.last_out is None:
+    if ctx.shift is None or ctx.last_out is None or _partly_absent(ctx):
         return None
     expected = ctx.shift.end_datetime(ctx.work_date, ctx.zone) - ctx.shift.grace_out
     if ctx.last_out < expected:

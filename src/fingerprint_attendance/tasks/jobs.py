@@ -56,10 +56,10 @@ def generate_absences(day: str | None = None) -> int:
     return _generate(date.fromisoformat(day) if day else None)
 
 
-def process_attendance(pairs: list[list[Any]]) -> int:
+def process_attendance(pairs: list[list[Any]], create_empty: bool = False) -> int:
     from ..services.attendance import process_pairs
 
-    return process_pairs([(p[0], p[1]) for p in pairs])
+    return process_pairs([(p[0], p[1]) for p in pairs], create_empty=create_empty)
 
 
 def recompute_attendance(start: str, end: str, enrollee_ids: list[int] | None = None) -> int:

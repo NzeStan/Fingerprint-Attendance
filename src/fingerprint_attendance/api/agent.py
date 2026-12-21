@@ -70,7 +70,8 @@ class AgentSessionListView(AgentAPIView):
         return Response(s.AgentSessionSerializer(qs, many=True).data)
 
     def post(self, request: Any) -> Response:
-        serializer = s.AgentStartSessionSerializer(data=request.data)
+        serializer = s.AgentStartSessionSerializer(data=request.data,
+                                                   context={"request": request})
         serializer.is_valid(raise_exception=True)
         session = services.agent_start_session(self.agent,
                                                serializer.validated_data["enrollee"],

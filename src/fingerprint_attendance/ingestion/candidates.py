@@ -31,6 +31,12 @@ class PunchCandidate:
     enrollee: Any = None
     dedupe_hash: str = ""
     work_date: date | None = None
+    owner_key: str | None = None
+
+    @property
+    def person(self) -> tuple[str | None, str]:
+        """Identifies a person: PINs are only unique within one owner."""
+        return (self.owner_key, self.pin)
 
     @classmethod
     def from_attlog(cls, record: Any, *, device: Any, source: str = "adms") -> PunchCandidate:

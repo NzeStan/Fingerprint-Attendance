@@ -6,9 +6,10 @@ database, an HR system) is up to the provider configured in settings.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
+from .. import owners
 from ..conf import settings
 from ..utils.timeutils import daterange
 from .types import DayInfo, LeaveInfo, ShiftInfo
@@ -63,9 +64,18 @@ class BaseScheduleProvider:
     def get_range(self, enrollee: Any, start: date, end: date) -> dict[date, ShiftInfo | None]:
         return {d: self.get_expected_shift(enrollee, d) for d in daterange(start, end)}
 
+    def has_roster(self, enrollee: Any, day: date) -> bool:
+        """Whether shifts are planned for this person around ``day``
+        (``ROSTER_DEFINES_WORKDAYS``)."""
+        week = self.get_range(enrollee, day - timedelta(days=6), day + timedelta(days=6))
+        return any(shift is not None for shift in week.values())
+
 
 class SettingsScheduleProvider(BaseScheduleProvider):
     """Fixed schedule from ``DEFAULT_SCHEDULE`` (optionally limited to ``weekdays``)."""
+
+    def has_roster(self, enrollee: Any, day: date) -> bool:
+        return bool(settings.DEFAULT_SCHEDULE)
 
     def get_expected_shift(self, enrollee: Any, day: date) -> ShiftInfo | None:
         config = settings.DEFAULT_SCHEDULE
@@ -80,7 +90,7 @@ class SettingsScheduleProvider(BaseScheduleProvider):
 class DatabaseScheduleProvider(BaseScheduleProvider):
     """``ShiftAssignment`` rows (enrollee-specific beats group at equal priority)."""
 
-    def get_expected_shift(self, enrollee: Any, day: date) -> ShiftInfo | None:
+    def _assignments(self, enrollee: Any, start: date, end: date) -> list[Any]:
         from django.db.models import Q
 
         from ..models import ShiftAssignment
@@ -89,14 +99,32 @@ class DatabaseScheduleProvider(BaseScheduleProvider):
         target = Q(enrollee=enrollee)
         if group_ids:
             target |= Q(device_group_id__in=group_ids)
-        candidates = (
-            ShiftAssignment.objects.select_related("schedule")
-            .filter(target, start_date__lte=day)
-            .filter(Q(end_date__isnull=True) | Q(end_date__gte=day))
+        return list(
+            owners.peers(ShiftAssignment.objects.select_related("schedule"), enrollee,
+                         lookup="schedule__owner_key")
+            .filter(target, start_date__lte=end)
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=start))
         )
+
+    def get_expected_shift(self, enrollee: Any, day: date) -> ShiftInfo | None:
+        return self._pick(self._assignments(enrollee, day, day), day)
+
+    def get_range(self, enrollee: Any, start: date, end: date) -> dict[date, ShiftInfo | None]:
+        if type(self).get_expected_shift is not DatabaseScheduleProvider.get_expected_shift:
+            return super().get_range(enrollee, start, end)  # respect a subclass's override
+        assignments = self._assignments(enrollee, start, end)
+        return {d: self._pick(assignments, d) for d in daterange(start, end)}
+
+    def has_roster(self, enrollee: Any, day: date) -> bool:
+        return bool(self._assignments(enrollee, day, day))
+
+    def _pick(self, assignments: list[Any], day: date) -> ShiftInfo | None:
         best = None
         best_key: tuple[int, int] | None = None
-        for assignment in candidates:
+        for assignment in assignments:
+            if assignment.start_date > day or (assignment.end_date
+                                               and assignment.end_date < day):
+                continue
             schedule = assignment.schedule
             if schedule.weekdays and day.weekday() not in [int(w) for w in schedule.weekdays]:
                 continue
@@ -141,7 +169,8 @@ class DefaultCalendarProvider(BaseCalendarProvider):
     """Resolution order: public holiday > weekend > leave > working day.
 
     Weekend days come from ``WEEKEND_DAYS`` unless the enrollee belongs to a device group
-    listed in ``WEEKEND_DAYS_BY_GROUP``. Subclass and override :meth:`classify` to add custom
+    listed in ``WEEKEND_DAYS_BY_GROUP`` (with owner scoping, ``"<owner_key>/<group name>"`` is
+    looked up first). Subclass and override :meth:`classify` to add custom
     day types (register them in ``fingerprint_attendance.registry.day_types``).
     """
 
@@ -153,8 +182,9 @@ class DefaultCalendarProvider(BaseCalendarProvider):
         overrides = settings.WEEKEND_DAYS_BY_GROUP or {}
         if overrides and enrollee is not None:
             for name in enrollee.groups.values_list("name", flat=True):
-                if name in overrides:
-                    return {int(d) for d in overrides[name]}
+                for key in (f"{enrollee.owner_key}/{name}", name):
+                    if key in overrides:
+                        return {int(d) for d in overrides[key]}
         return {int(d) for d in settings.WEEKEND_DAYS or []}
 
     def classify(self, enrollee: Any, day: date, *, holiday: Any, leave: LeaveInfo | None,
@@ -165,8 +195,9 @@ class DefaultCalendarProvider(BaseCalendarProvider):
         if day.weekday() in weekend:
             return DayInfo(day, "weekend", "Weekend", True, {})
         if leave is not None:
-            return DayInfo(day, "leave", leave.label, leave.is_paid,
-                           {"leave_type": leave.leave_type, **leave.metadata})
+            from .absences import leave_day
+
+            return leave_day(day, leave)
         return DayInfo(day, "workday", "", True, {})
 
     def get_day_info(self, enrollee: Any, day: date) -> DayInfo:
@@ -174,7 +205,10 @@ class DefaultCalendarProvider(BaseCalendarProvider):
 
     def _range_for(self, enrollee: Any, start: date, end: date) -> dict[date, DayInfo]:
         holidays = self.holidays.get_holidays(start, end, enrollee=enrollee)
-        leaves = self.leave.get_leaves(enrollee, start, end) if enrollee is not None else {}
+        from .absences import provided_absences
+
+        leaves = {**self.leave.get_leaves(enrollee, start, end),
+                  **provided_absences(enrollee, start, end)} if enrollee is not None else {}
         weekend = self.weekend_days(enrollee)
         return {d: self.classify(enrollee, d, holiday=holidays.get(d), leave=leaves.get(d),
                                  weekend=weekend)

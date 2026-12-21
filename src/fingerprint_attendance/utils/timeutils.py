@@ -38,10 +38,16 @@ def default_device_zone() -> ZoneInfo:
 
 
 def device_zone(device: Device | None) -> ZoneInfo:
-    if device is not None and device.timezone:
-        # an invalid per-device value must not break ingestion
-        with contextlib.suppress(Exception):
-            return get_zone(device.timezone)
+    """The device's own timezone, else its device group's (first by name), else the default."""
+    if device is not None:
+        name: str | None = device.timezone
+        if not name and device.pk:
+            name = (device.groups.exclude(timezone="").order_by("name")
+                    .values_list("timezone", flat=True).first())
+        if name:
+            # an invalid value must not break ingestion
+            with contextlib.suppress(Exception):
+                return get_zone(name)
     return default_device_zone()
 
 

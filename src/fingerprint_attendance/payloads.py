@@ -106,6 +106,7 @@ def attendance_day_payload(day: Any) -> dict[str, Any]:
     worked: timedelta | None = day.worked_duration
     return {
         "id": str(day.uuid),
+        "owner_key": day.owner_key,
         "enrollee_id": str(day.enrollee.uuid),
         "work_date": _dt(day.work_date),
         "status": day.status,
@@ -114,4 +115,45 @@ def attendance_day_payload(day: Any) -> dict[str, Any]:
         "last_out": _dt(day.last_out),
         "worked_seconds": worked.total_seconds() if worked is not None else None,
         "day_type": day.day_type,
+        "credit": str(day.credit) if day.credit is not None else None,
+        "worked_minutes": day.worked_minutes,
+        "late_minutes": day.late_minutes,
+        "early_leave_minutes": day.early_leave_minutes,
+        "overtime_minutes": day.overtime_minutes,
+        "overtime_rest_day_minutes": day.overtime_rest_day_minutes,
+        "overtime_holiday_minutes": day.overtime_holiday_minutes,
+        "origin": day.origin,
+        "policy_version": day.policy_version,
+    }
+
+
+def adjustment_payload(adjustment: Any) -> dict[str, Any]:
+    return {
+        "id": str(adjustment.uuid),
+        "owner_key": adjustment.owner_key,
+        "enrollee_id": str(adjustment.enrollee.uuid),
+        "employee_id": str(adjustment.enrollee.employee_id),
+        "start_date": _dt(adjustment.start_date),
+        "end_date": _dt(adjustment.end_date),
+        "adjustment_type": adjustment.adjustment_type,
+        "proposed_status": adjustment.proposed_status,
+        "credit": str(adjustment.credit) if adjustment.credit is not None else None,
+        "is_paid": adjustment.is_paid,
+        "reference": adjustment.reference,
+        "source": adjustment.source,
+        "status": adjustment.status,
+        "decided_at": _dt(adjustment.decided_at),
+    }
+
+
+def period_payload(period: Any) -> dict[str, Any]:
+    return {
+        "id": str(period.uuid),
+        "owner_key": period.owner_key,
+        "name": period.name,
+        "start_date": _dt(period.start_date),
+        "end_date": _dt(period.end_date),
+        "status": period.status,
+        "locked_at": _dt(period.locked_at),
+        "unlocked_at": _dt(period.unlocked_at),
     }

@@ -60,3 +60,23 @@ class DeviceRejected(FPAError):
 
     code = "device_rejected"
     status_code = 403
+
+
+class PermissionRequired(FPAError):
+    """You do not have permission to do this."""
+
+    code = "permission_denied"
+    status_code = 403
+
+
+class PeriodLocked(NotAllowed):
+    """The attendance period is locked."""
+
+    code = "period_locked"
+
+
+class DependencyMissing(FPAError):
+    """An optional dependency is not installed."""
+
+    code = "dependency_missing"
+    status_code = 501

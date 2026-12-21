@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -29,6 +30,9 @@ class LeaveInfo:
     label: str = "Leave"
     is_paid: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
+    #: attendance credit; ``None`` means 1 when paid and 0 when unpaid
+    credit: Decimal | None = None
+    reference: str = ""
 
 
 @dataclass(frozen=True)

@@ -201,6 +201,16 @@ def check_settings(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckM
             except ValueError as exc:
                 messages.append(_error(f"{name}: {exc}", "E017", "Use e.g. '600/m'."))
 
+    # fpa.E025 -- custom policy rules.
+    from .conf import import_object
+
+    for name, path in (get("POLICY_CUSTOM_RULES") or {}).items():
+        try:
+            if not callable(import_object(path, setting="POLICY_CUSTOM_RULES")):
+                raise ImproperlyConfigured(f"{path} is not callable")
+        except ImproperlyConfigured as exc:
+            messages.append(_error(f"POLICY_CUSTOM_RULES[{name!r}]: {exc}", "E025"))
+
     # fpa.E018 -- weekend days.
     weekend = list(get("WEEKEND_DAYS") or [])
     for days in (get("WEEKEND_DAYS_BY_GROUP") or {}).values():
@@ -220,8 +230,6 @@ def check_settings(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckM
 
     # fpa.E021 -- hooks.
     hooks = get("HOOKS") or {}
-    from .conf import import_object
-
     for event, paths in hooks.items():
         if isinstance(paths, str):
             paths = [paths]
@@ -268,3 +276,27 @@ def check_settings(app_configs: Any = None, **kwargs: Any) -> list[checks.CheckM
             messages.append(_error("The 'holidays' provider needs HOLIDAYS_COUNTRY.", "E024"))
 
     return messages
+
+
+@checks.register(TAG, checks.Tags.database)
+def check_owner_keys(app_configs: Any = None, databases: Any = None,
+                     **kwargs: Any) -> list[checks.CheckMessage]:
+    """fpa.W005 -- rows that became invisible when owner scoping was turned on. Database
+    checks run during ``migrate`` and ``check --database default``."""
+    if not databases:
+        return []
+    from django.db import DatabaseError
+
+    from . import owners
+    from .services.ownership import unassigned_rows
+
+    try:
+        counts = unassigned_rows() if owners.enabled() else {}
+    except DatabaseError:  # not migrated yet
+        return []
+    if not counts:
+        return []
+    listed = ", ".join(f"{name}: {count}" for name, count in counts.items())
+    return [_warning(f"Records without an owner are hidden from scoped callers ({listed}).",
+                     "W005", "Run `python manage.py fpa_sync_owners`, then set owner_key on the "
+                             "rest.")]

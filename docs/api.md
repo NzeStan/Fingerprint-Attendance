@@ -21,7 +21,12 @@ Mounted at `API_URL_PREFIX` + `v1/` (default `/api/fingerprint/v1/`) under the
 | `agent/...` | the [agent API](agent.md) (`Authorization: Agent <key>`) |
 | `commands/` | list/retrieve; `cancel`, `retry` |
 | `punches/` | list (cursor paginated), retrieve; `latest?after=<sequence>` (polling), `manual`, `import`, `{id}/adjust` |
-| `attendance-days/` | list/retrieve; `recompute` (404 when processing is disabled) |
+| `attendance-days/` | list/retrieve; `recompute` (404 when processing is disabled; 409 when every date is locked, otherwise `locked_dates` lists what was skipped) |
+| `attendance-adjustments/` | list, retrieve, create (`enrollee` id or `employee`); `approve`, `reject`, `cancel` (`{"note": "..."}`). See [adjustments](adjustments.md) |
+| `attendance-imports/` | list, retrieve, create (multipart `kind` + `file`: preview only); `template?kind=&output=`, `{id}/errors?output=`, `commit`, `discard` |
+| `attendance-policies/` | list, retrieve, create (= next version), delete while unused. See [policies](policies.md) |
+| `attendance-periods/` | list, retrieve, create (= lock); `unlock` (`{"note": "...", "recompute": true}`), `lock`. See [locks](periods.md) |
+| `attendance-summary/` | totals: `?from=&to=&enrollee=&group=&output=json\|csv\|xlsx` |
 | `calendar/` | resolved days for an enrollee and date range |
 | `holidays/` | CRUD |
 | `work-schedules/`, `shift-assignments/` | CRUD (when `SCHEDULE_MODELS_ENABLED`) |
@@ -54,7 +59,16 @@ Replace a generated FilterSet with `FILTERSET_OVERRIDES = {"punches": "myapp.MyF
 Dangerous actions also require model permissions, which superusers always pass:
 `approve_device`, `control_device`, `clear_device_logs`, `clear_device_data`,
 `reupload_device_logs`, `send_raw_command`, `view_template_data`, `import_templates`,
-`create_manual_punch`, `import_punches`, `adjust_punch`.
+`create_manual_punch`, `import_punches`, `adjust_punch`, `approve_attendanceadjustment`,
+`reject_attendanceadjustment`, `cancel_attendanceadjustment` (these three through
+[`APPROVAL_BACKEND`](adjustments.md#who-may-decide)), `lock_attendanceperiod`,
+`unlock_attendanceperiod`, `import_attendance`, `add_attendancepolicy`,
+`delete_attendancepolicy`, `view_attendanceday` (summary).
+
+## Several owners
+
+With [`OWNER_RESOLVER`](owners.md) set, every list, detail, action and download is limited to the
+caller's owner, records show their `owner_key`, and ids of other owners answer 404.
 
 ## Other overrides
 

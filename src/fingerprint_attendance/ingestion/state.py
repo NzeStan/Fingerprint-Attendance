@@ -20,12 +20,12 @@ from .candidates import PunchCandidate
 
 
 class ResolverContext:
-    def __init__(self, existing_counts: dict[tuple[str, date], int]) -> None:
+    def __init__(self, existing_counts: dict[tuple[Any, date], int]) -> None:
         self._counts = existing_counts
 
     def previous_punch_count(self, candidate: PunchCandidate) -> int:
         assert candidate.work_date is not None
-        return self._counts.get((candidate.pin, candidate.work_date), 0)
+        return self._counts.get((candidate.person, candidate.work_date), 0)
 
 
 class BasePunchStateResolver:
@@ -52,9 +52,9 @@ class _SequenceResolver(BasePunchStateResolver):
         raise NotImplementedError
 
     def resolve(self, candidates: list[PunchCandidate], context: ResolverContext) -> None:
-        seen: dict[tuple[str, Any], int] = defaultdict(int)
+        seen: dict[tuple[Any, Any], int] = defaultdict(int)
         for c in candidates:
-            key = (c.pin, c.work_date)
+            key = (c.person, c.work_date)
             position = context.previous_punch_count(c) + seen[key]
             seen[key] += 1
             c.state = self.state_for(position)

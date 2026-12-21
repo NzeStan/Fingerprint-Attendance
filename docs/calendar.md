@@ -7,7 +7,8 @@ to provider interfaces, each set by a dotted-path setting.
 |---|---|---|
 | `CALENDAR_PROVIDER` | `BaseCalendarProvider` (`get_day_info`, `get_day_type`, `get_range`) | `DefaultCalendarProvider`: public holiday > weekend > leave > working day |
 | `HOLIDAY_PROVIDER` | `BaseHolidayProvider` (`get_holidays(start, end, enrollee=)`) | `chained` over `HOLIDAY_PROVIDER_CHAIN = ["database", "settings"]` |
-| `LEAVE_PROVIDER` | `BaseLeaveProvider` (`get_leaves(enrollee, start, end)`) | `NullLeaveProvider` (connect your HR system) |
+| `ABSENCE_PROVIDER` | `BaseAbsenceProvider` (`get_absences(employee, start, end)`) | `NullAbsenceProvider` (connect your leave or assignment system) |
+| `LEAVE_PROVIDER` | `BaseLeaveProvider` (`get_leaves(enrollee, start, end)`) | `NullLeaveProvider`. The 0.1.0 interface, still supported |
 | `SCHEDULE_PROVIDER` | `BaseScheduleProvider` (`get_expected_shift(enrollee, date) -> ShiftInfo`) | `settings` (`DEFAULT_SCHEDULE`); `database` uses `WorkSchedule` / `ShiftAssignment` |
 
 ## Holidays
@@ -38,12 +39,13 @@ FINGERPRINT_ATTENDANCE = {
 
 Day types (`workday`, `weekend`, `public_holiday`, `leave`, `off`) and statuses (`present`,
 `absent`, `late`, `early_leave`, `incomplete`, `worked_on_off_day`, `worked_on_holiday`,
-`on_leave`, `off`) are open registries:
+`on_leave`, `off`, and `official_duty`, `training`, `remote_work`, `half_day` from
+[adjustments](adjustments.md)) are open registries:
 
 ```python
 from fingerprint_attendance.registry import day_types, attendance_statuses
 day_types.register("company_event", "Company event", is_working=True)
-attendance_statuses.register("attended_event", "Attended event")
+attendance_statuses.register("attended_event", "Attended event", credit="1")
 ```
 
 `STATUS_RULES` is an ordered list of callables `rule(ctx) -> str | list[str] | None`. Returned
@@ -70,7 +72,41 @@ For night shifts use `DAY_BOUNDARY_RESOLVER="shift_aware"`. Punches up to
 `OVERNIGHT_SHIFT_MARGIN` after an overnight shift ends belong to the date the shift started.
 `offset` (with `DAY_START_TIME`) is a simpler alternative.
 
-## Absences
+### Rosters that decide the working days
+
+`ROSTER_DEFINES_WORKDAYS = True` lets shifts override the weekend: a rostered Saturday is a
+working day, and a weekday without a shift is a day off. Public holidays and approved absences
+are not affected, and people without any roster keep the calendar's days. It is off by default.
+
+## Approved absences
+
+Return approved leave and official assignments from your own system, so that nobody is marked
+`absent` because a punch is missing:
+
+```python
+from fingerprint_attendance.calendar.absences import AbsenceInfo, BaseAbsenceProvider
+
+class LeaveApp(BaseAbsenceProvider):
+    def get_absences(self, employee, start, end):
+        for leave in Leave.objects.filter(employee=employee, approved=True,
+                                          start__lte=end, end__gte=start):
+            for day in leave.days():
+                yield AbsenceInfo(day, type="annual_leave", credit=Decimal("1"), paid=True,
+                                  reference=leave.number)
+
+FINGERPRINT_ATTENDANCE["ABSENCE_PROVIDER"] = "myapp.attendance.LeaveApp"
+```
+
+Plain dicts with the same keys work too. Without `credit`, a paid absence gives 1 and an unpaid
+one 0. Two entries for one date (two half days) are added up. Somebody who works on a day of
+absence keeps the credit they earned, and the absence only fills the rest, up to 1. On the same
+date `ABSENCE_PROVIDER` wins over `LEAVE_PROVIDER`. Public holidays and weekends still come
+first.
+
+Call `services.calendar_changed(start, end, enrollee_ids=[...])` when an absence is approved or
+withdrawn, so that days already computed are updated.
+
+## Absence generation
 
 `fpa_generate_absences --date` (or the periodic job) creates day rows for every active
 enrollee (created before that date) after `ABSENCE_CUTOFF_TIME`: `absent` on working days
@@ -79,7 +115,8 @@ without punches, `on_leave`, `off` on non-working days. It is switched with
 
 ## Recompute on change
 
-Holiday, schedule and assignment changes recompute affected days automatically. Call
+Holiday, schedule and assignment changes recompute affected days automatically, except in
+[locked periods](periods.md). Call
 `services.calendar_changed(start, end, enrollee_ids=[...])` when leave or rosters change in
 your own systems. Punches on non-working days are always stored; only their classification
 changes.

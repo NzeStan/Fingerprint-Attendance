@@ -9,7 +9,7 @@ from typing import Any
 from django.db import transaction
 from django.db.models import Count, Max, Q
 
-from .. import payloads
+from .. import owners, payloads
 from ..conf import settings
 from ..constants import (
     OPEN_COMMAND_STATUSES,
@@ -45,6 +45,11 @@ def register_device(serial_number: str, *, name: str = "", status: str | None = 
     if status is None:
         status = (DeviceStatus.PENDING_APPROVAL if settings.ADMS_REQUIRE_DEVICE_APPROVAL
                   else DeviceStatus.ACTIVE)
+    if owners.enabled():
+        fields["owner_key"] = fields.get("owner_key") or owners.device_owner(
+            serial_number.strip())
+        if not fields["owner_key"]:
+            status = DeviceStatus.PENDING_APPROVAL  # nobody's device cannot be active
     device = Device.objects.create(serial_number=serial_number.strip(), name=name,
                                    status=status, **fields)
     if status == DeviceStatus.ACTIVE:
@@ -60,12 +65,19 @@ def register_device(serial_number: str, *, name: str = "", status: str | None = 
 def _schedule_backfill(device: Any) -> None:
     from ..tasks.backends import enqueue
 
-    enqueue("fingerprint_attendance.tasks.jobs.backfill_device", device.pk)
+    # with owner scoping the device may still hold people of a previous owner
+    job = "reconcile_device_scope" if owners.enabled() else "backfill_device"
+    enqueue(f"fingerprint_attendance.tasks.jobs.{job}", device.pk)
 
 
 def approve_device(device: Any, *, by: Any = None) -> Any:
     if device.status == DeviceStatus.ACTIVE:
         return device
+    if owners.enabled() and not device.owner_key:
+        key = owners.device_owner(device.serial_number)
+        if key is None:
+            raise NotAllowed("the owner of this device is unknown", code="owner_unresolved")
+        set_device_owner(device, key)
     device.status = DeviceStatus.ACTIVE
     device.approved_at = now()
     device.approved_by = by if getattr(by, "pk", None) else None
@@ -74,6 +86,82 @@ def approve_device(device: Any, *, by: Any = None) -> Any:
     emit("device_approved", payloads.device_payload(device), device=device)
     if settings.SYNC_ON_DEVICE_APPROVAL:
         _schedule_backfill(device)
+    return device
+
+
+def set_device_owner(device: Any, owner_key: str, *, by: Any = None) -> Any:
+    """Give a device to an owner.
+
+    A device without an owner brings along the punches it already sent. A device that changes
+    owner must be approved again: its groups of the old owner and its pending commands are
+    dropped, the old owner's people are deleted from it, and punches made before the change
+    are never attributed to the new owner.
+    """
+    from ..constants import SyncStatus
+    from ..models import DeviceEnrolleeSync, DeviceEventLog, Enrollee, Punch
+    from .commands import cancel_pending, queue_command
+    from .enrollees import link_unknown_punches
+
+    old = device.owner_key
+    if old == owner_key:
+        return device
+    with transaction.atomic():
+        device.owner_key = owner_key
+        fields = ["owner_key", "updated_at"]
+        if old is not None:
+            device.capabilities = {**(device.capabilities or {}), "owner_since": now().isoformat()}
+            fields.append("capabilities")
+            if device.status == DeviceStatus.ACTIVE:
+                device.status = DeviceStatus.PENDING_APPROVAL
+                fields.append("status")
+        device.save(update_fields=fields)
+        for group in device.groups.exclude(owner_key=owner_key):
+            device.groups.remove(group)
+        if old is None:
+            mine = Punch.objects.filter(device=device, owner_key__isnull=True)
+            mine.filter(Q(enrollee__isnull=True) | Q(enrollee__owner_key=owner_key)).update(
+                owner_key=owner_key)
+            DeviceEventLog.objects.filter(device=device, owner_key__isnull=True).update(
+                owner_key=owner_key)
+            pins = set(Punch.objects.filter(device=device, enrollee__isnull=True)
+                       .values_list("raw_pin", flat=True))
+            for enrollee in Enrollee.objects.filter(owner_key=owner_key, device_pin__in=pins):
+                link_unknown_punches(enrollee)
+        else:
+            cancel_pending(device, reason="device changed owner")
+            # delivered first once the device is approved: PINs may be in use by both owners
+            for record in (DeviceEnrolleeSync.objects.filter(device=device)
+                           .exclude(enrollee__owner_key=owner_key)
+                           .exclude(status__in=[SyncStatus.DELETED, SyncStatus.OUT_OF_SCOPE])
+                           .select_related("enrollee")):
+                queue_command(device, "delete_user",
+                              {"pin": record.enrollee.device_pin, "reason": "out of scope"},
+                              enrollee=record.enrollee, audit=False,
+                              dedupe_key=f"delete:{record.enrollee_id}:"
+                                         f"{record.enrollee.device_pin}")
+                record.status = SyncStatus.DELETING
+                record.save(update_fields=["status", "updated_at"])
+        log_action("device.set_owner", actor=by, obj=device)
+    return device
+
+
+def _refresh_device_owner(device: Any) -> Any:
+    """Ask ``OWNER_RESOLVER`` who owns a device that just connected."""
+    if not owners.enabled():
+        return device
+    key = owners.device_owner(device.serial_number)
+    if key is None:
+        if not device.owner_key and device.status == DeviceStatus.ACTIVE:
+            device.status = DeviceStatus.PENDING_APPROVAL
+            device.save(update_fields=["status", "updated_at"])
+        return device
+    if key == device.owner_key:
+        return device
+    claimed = not device.owner_key
+    set_device_owner(device, key)
+    if claimed and not settings.ADMS_REQUIRE_DEVICE_APPROVAL \
+            and device.status == DeviceStatus.PENDING_APPROVAL:
+        approve_device(device)
     return device
 
 
@@ -122,7 +210,7 @@ def resolve_adms_device(serial: str, *, ip: str | None, token: str | None) -> An
                                       message="invalid or missing device token",
                                       data={"ip": ip})
         raise DeviceRejected("invalid device token", code="invalid_token")
-    return device
+    return _refresh_device_owner(device)
 
 
 # --------------------------------------------------------------------------- liveness
@@ -433,11 +521,14 @@ def device_health(device: Any, *, server_count: int | None = None,
     }
 
 
-def health_summary() -> dict[str, Any]:
+def health_summary(*, owner_key: Any = owners.ALL_OWNERS) -> dict[str, Any]:
     from ..constants import SyncStatus
     from ..models import Device, DeviceEnrolleeSync, Enrollee, Punch
 
-    devices = list(Device.objects.annotate(
+    def mine(queryset: Any) -> Any:
+        return owners.scope(queryset, owner_key)
+
+    devices = list(mine(Device.objects.all()).annotate(
         server_count=Count("punches"),
         open_commands=Count("commands", filter=Q(commands__status__in=OPEN_COMMAND_STATUSES)),
     ))
@@ -445,13 +536,15 @@ def health_summary() -> dict[str, Any]:
     from django.utils import timezone as dj_tz
 
     today_start = dj_tz.localtime().replace(hour=0, minute=0, second=0, microsecond=0)
-    unsynced = (DeviceEnrolleeSync.objects
+    unsynced = (mine(DeviceEnrolleeSync.objects.all())
                 .filter(enrollee__is_active=True)
                 .exclude(status__in=[SyncStatus.SYNCED, SyncStatus.DELETED,
                                      SyncStatus.OUT_OF_SCOPE])
                 .values("enrollee").distinct().count())
     from ..models import DeviceCommand
 
+    commands = mine(DeviceCommand.objects.all())
+    punches_today = mine(Punch.objects.filter(punched_at__gte=today_start))
     return {
         "devices": {
             "total": len(devices),
@@ -461,18 +554,17 @@ def health_summary() -> dict[str, Any]:
                                     if d.status == DeviceStatus.PENDING_APPROVAL),
         },
         "commands": {
-            "pending": DeviceCommand.objects.filter(status=CommandStatus.PENDING).count(),
-            "sent": DeviceCommand.objects.filter(status=CommandStatus.SENT).count(),
-            "failed": DeviceCommand.objects.filter(status=CommandStatus.FAILED).count(),
+            "pending": commands.filter(status=CommandStatus.PENDING).count(),
+            "sent": commands.filter(status=CommandStatus.SENT).count(),
+            "failed": commands.filter(status=CommandStatus.FAILED).count(),
         },
         "enrollees": {
-            "active": Enrollee.objects.filter(is_active=True).count(),
+            "active": mine(Enrollee.objects.filter(is_active=True)).count(),
             "unsynced": unsynced,
         },
         "punches": {
-            "today": Punch.objects.filter(punched_at__gte=today_start).count(),
-            "unknown_pin_today": Punch.objects.filter(punched_at__gte=today_start)
-            .with_flag("unknown_pin").count(),
+            "today": punches_today.count(),
+            "unknown_pin_today": punches_today.with_flag("unknown_pin").count(),
         },
         "device_health": [
             device_health(d, server_count=d.server_count, pending_commands=d.open_commands)

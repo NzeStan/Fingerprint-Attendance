@@ -115,6 +115,55 @@ class EventLogType(models.TextChoices):
     OTHER = "other", _("Other")
 
 
+class AdjustmentStatus(models.TextChoices):
+    PENDING = "pending", _("Pending")
+    APPROVED = "approved", _("Approved")
+    REJECTED = "rejected", _("Rejected")
+    CANCELLED = "cancelled", _("Cancelled")
+
+
+class AdjustmentSource(models.TextChoices):
+    MANUAL = "manual", _("Manual")
+    IMPORT = "import", _("Import")
+    API = "api", _("API")
+
+
+class DayOrigin(models.TextChoices):
+    """What an attendance day's result came from (blank: nothing was recorded)."""
+
+    PUNCH = "punch", _("Punches")
+    ADJUSTMENT = "adjustment", _("Adjustment")
+    ABSENCE = "absence", _("Absence")
+
+
+class PolicyScope(models.TextChoices):
+    GLOBAL = "global", _("Everyone")
+    SHIFT = "shift", _("Shift")
+    GROUP = "group", _("Group key")
+
+
+class RoundingMode(models.TextChoices):
+    NEAREST = "nearest", _("Nearest")
+    UP = "up", _("Up (later)")
+    DOWN = "down", _("Down (earlier)")
+
+
+class PeriodStatus(models.TextChoices):
+    LOCKED = "locked", _("Locked")
+    UNLOCKED = "unlocked", _("Unlocked")
+
+
+class ImportKind(models.TextChoices):
+    ADJUSTMENTS = "adjustments", _("Adjustments")
+    MANUAL_PUNCHES = "manual_punches", _("Manual punches")
+
+
+class ImportStatus(models.TextChoices):
+    PREVIEW = "preview", _("Preview")
+    COMMITTED = "committed", _("Committed")
+    DISCARDED = "discarded", _("Discarded")
+
+
 #: ZKTeco finger index names (0-9).
 FINGER_NAMES = {
     0: "left_little",

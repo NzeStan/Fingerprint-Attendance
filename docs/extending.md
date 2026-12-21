@@ -24,6 +24,20 @@ scratch if you want full control. `process_range`, `recompute` and `process_pair
 provided. Set `ATTENDANCE_PROCESSOR = None` to disable processing and compute attendance
 yourself from `Punch` rows (`Punch.objects.effective()` excludes soft duplicates).
 
+To keep policies, adjustments, absences and locks working, extend `FirstInLastOutProcessor` and
+override `build_context` or `apply_rules`. A processor written from scratch must handle them
+itself; locked periods are protected in any case.
+
+## Owners, absences, policies and approval
+
+| Setting | Interface | Guide |
+|---|---|---|
+| `OWNER_RESOLVER` | `owners.BaseOwnerResolver` | [Several owners](owners.md) |
+| `ABSENCE_PROVIDER` | `calendar.absences.BaseAbsenceProvider` | [Calendar](calendar.md#approved-absences) |
+| `POLICY_GROUP_RESOLVER`, `POLICY_CUSTOM_RULES` | callables | [Policies](policies.md) |
+| `ATTENDANCE_ZONE_RESOLVER` | `site` or a callable | [Time zones](policies.md#time-zones) |
+| `APPROVAL_BACKEND` | `approvals.BaseApprovalBackend` | [Adjustments](adjustments.md#who-may-decide) |
+
 ## Sync strategy
 
 ```python

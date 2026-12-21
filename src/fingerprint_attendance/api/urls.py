@@ -29,6 +29,10 @@ DEFAULT_VIEWSETS: dict[str, Any] = {
     "commands": views.DeviceCommandViewSet,
     "punches": views.PunchViewSet,
     "attendance-days": views.AttendanceDayViewSet,
+    "attendance-adjustments": views.AttendanceAdjustmentViewSet,
+    "attendance-policies": views.AttendancePolicyViewSet,
+    "attendance-periods": views.AttendancePeriodViewSet,
+    "attendance-imports": views.AttendanceImportViewSet,
     "holidays": views.HolidayViewSet,
     "work-schedules": views.WorkScheduleViewSet,
     "shift-assignments": views.ShiftAssignmentViewSet,
@@ -69,6 +73,8 @@ agent_patterns: list[Any] = [
 
 v1_patterns: list[Any] = [
     path("health/", views.HealthView.as_view(), name="health"),
+    path("attendance-summary/", views.AttendanceSummaryView.as_view(),
+         name="attendance-summary"),
     path("calendar/", views.CalendarView.as_view(), name="calendar"),
     path("agent/", include(agent_patterns)),
     path("", include(router.urls)),

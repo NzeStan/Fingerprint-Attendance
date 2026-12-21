@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
+from .. import owners
 from ..conf import import_object, settings
 from ..utils.timeutils import daterange
 from .types import HolidayInfo
@@ -82,7 +83,8 @@ class DatabaseHolidayProvider(BaseHolidayProvider):
             group_ids = list(enrollee.groups.values_list("pk", flat=True))
             if group_ids:
                 scope_q |= Q(scope=HolidayScope.DEVICE_GROUP, device_group_id__in=group_ids)
-        rows = Holiday.objects.filter(scope_q).filter(
+        holidays = owners.peers(Holiday.objects.all(), enrollee)
+        rows = holidays.filter(scope_q).filter(
             Q(date__range=(start, end)) | Q(recurring=True))
         rank: dict[str, int] = {HolidayScope.ENROLLEE: 3, HolidayScope.DEVICE_GROUP: 2,
                                 HolidayScope.ALL: 1}
