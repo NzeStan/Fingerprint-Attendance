@@ -80,6 +80,10 @@ or `GET /api/fingerprint/v1/punches/latest/?after=<sequence>` for polling, webho
 WebSocket consumer. Daily results are in `AttendanceDay`
 (`GET /api/fingerprint/v1/attendance-days/`).
 
+Next steps: [policies, credit and overtime](policies.md), [corrections with
+approval](adjustments.md), [summaries and locking](periods.md), and [several
+owners](owners.md).
+
 ## 6. Periodic jobs
 
 With Celery:

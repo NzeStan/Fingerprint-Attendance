@@ -14,6 +14,7 @@
 | `fpa_pull_attendance [--device] [--full] [--loop]` | pull-mode import | cron or `--loop` |
 | `fpa_live_capture [--device] [--timeout]` | pull-mode live listener | always-on service |
 | `fpa_rotate_template_keys [--batch-size]` | re-encrypt templates with the newest key | after adding a key |
+| `fpa_sync_owners` | fill in `owner_key` on existing rows and list the rest ([owners](owners.md)) | after setting `OWNER_RESOLVER` |
 | `fpa_generate_key` | print a new Fernet key | setup |
 | `fpa_create_agent NAME [--algorithm 10]` | create a desktop enrollment agent (prints key once) | setup |
 

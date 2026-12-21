@@ -22,13 +22,14 @@ from typing import Any
 
 from django.db import transaction
 
-from .. import payloads
+from .. import owners, payloads
 from ..conf import settings
 from ..events import emit
+from ..locks import LockBook
 from ..models import Enrollee, Punch, encode_flags
 from ..processing.boundaries import get_day_boundary
 from ..utils.logging import get_logger
-from ..utils.timeutils import device_zone, now, to_utc
+from ..utils.timeutils import device_zone, ensure_aware, now, to_utc
 from .candidates import PunchCandidate
 from .dedupe import hash_key
 from .state import ResolverContext, get_state_resolver
@@ -67,6 +68,14 @@ def ingest_punches(candidates: Iterable[PunchCandidate], *, device: Any = None,
     boundary = get_day_boundary()
 
     # 1. normalise -------------------------------------------------------------------
+    zones: dict[Any, Any] = {}
+
+    def zone_of(dev: Any) -> Any:
+        key = getattr(dev, "pk", None)
+        if key not in zones:
+            zones[key] = device_zone(dev)
+        return zones[key]
+
     valid: list[PunchCandidate] = []
     for c in items:
         if c.device is None:
@@ -75,9 +84,9 @@ def ingest_punches(candidates: Iterable[PunchCandidate], *, device: Any = None,
             if c.local_time is None:
                 result.rejected.append((c, "no time"))
                 continue
-            c.punched_at = to_utc(c.local_time, device_zone(c.device))
+            c.punched_at = to_utc(c.local_time, zone_of(c.device))
         elif c.punched_at.tzinfo is None:
-            c.punched_at = to_utc(c.punched_at, device_zone(c.device))
+            c.punched_at = to_utc(c.punched_at, zone_of(c.device))
         if not c.raw_time:
             c.raw_time = (c.local_time.strftime("%Y-%m-%d %H:%M:%S") if c.local_time else "")
         c.pin = str(c.pin).strip()
@@ -85,10 +94,26 @@ def ingest_punches(candidates: Iterable[PunchCandidate], *, device: Any = None,
 
     # 2. enrollees ---------------------------------------------------------------------
     pins = {c.pin for c in valid}
-    enrollees = {e.device_pin: e for e in Enrollee.objects.filter(device_pin__in=pins)}
+    scoped = owners.enabled()
+    for c in valid:
+        if scoped:
+            c.owner_key = owners.owner_of(c.device if c.device is not None else c.enrollee)
+            since = (getattr(c.device, "capabilities", None) or {}).get("owner_since")
+            if since and c.punched_at is not None and c.punched_at < ensure_aware(since):
+                c.owner_key = None  # made while the device belonged to somebody else
+    candidates_qs = Enrollee.objects.filter(device_pin__in=pins)
+    if scoped:
+        candidates_qs = candidates_qs.filter(
+            owner_key__in={c.owner_key for c in valid if c.owner_key})
+    # a PIN only identifies a person within one owner
+    enrollees = {(e.owner_key if scoped else None, e.device_pin): e for e in candidates_qs}
     kept: list[PunchCandidate] = []
     for c in valid:
-        c.enrollee = c.enrollee or enrollees.get(c.pin)
+        if c.enrollee is not None and c.device is not None and not owners.same_owner(
+                c.enrollee, c.device):
+            result.rejected.append((c, "device belongs to another owner"))
+            continue
+        c.enrollee = c.enrollee or enrollees.get((c.owner_key, c.pin))
         if c.enrollee is None:
             if not settings.ACCEPT_UNKNOWN_PIN_PUNCHES:
                 result.rejected.append((c, "unknown pin"))
@@ -113,9 +138,12 @@ def ingest_punches(candidates: Iterable[PunchCandidate], *, device: Any = None,
     if not fresh:
         return result
 
+    locks = LockBook()
     for c in fresh:
         assert c.punched_at is not None
         c.work_date = boundary.work_date(c.punched_at, c.enrollee)
+        if locks.is_locked(c.owner_key or getattr(c.enrollee, "owner_key", None), c.work_date):
+            c.flags.add("locked_period")  # stored, but the locked day does not change
 
     # 4. soft duplicates + history for sequence resolvers ------------------------------------
     window = timedelta(seconds=max(int(settings.DEDUPE_WINDOW_SECONDS or 0), 0))
@@ -147,6 +175,7 @@ def ingest_punches(candidates: Iterable[PunchCandidate], *, device: Any = None,
     # 7. save --------------------------------------------------------------------------------
     rows = [
         Punch(
+            owner_key=c.owner_key,
             enrollee=c.enrollee,
             raw_pin=c.pin[:24],
             device=c.device,
@@ -195,12 +224,13 @@ def ingest_punches(candidates: Iterable[PunchCandidate], *, device: Any = None,
 def _load_history(fresh: list[PunchCandidate], boundary: Any, window: timedelta, *,
                   need_days: bool) -> dict[str, Any]:
     """One query: existing effective punches for these PINs around the batch."""
-    counts: dict[tuple[str, date], int] = defaultdict(int)
-    times: dict[str, list[datetime]] = defaultdict(list)
+    counts: dict[tuple[Any, date], int] = defaultdict(int)
+    times: dict[Any, list[datetime]] = defaultdict(list)
     if not window and not need_days:
         return {"counts": counts, "times": times}
     pins = {c.pin for c in fresh}
-    enrollee_by_pin = {c.pin: c.enrollee for c in fresh}
+    enrollee_by_pin = {c.person: c.enrollee for c in fresh}
+    scoped = owners.enabled()
     starts, ends = [], []
     for c in fresh:
         assert c.work_date is not None
@@ -214,30 +244,33 @@ def _load_history(fresh: list[PunchCandidate], boundary: Any, window: timedelta,
     qs = (Punch.objects.effective().filter(raw_pin__in=pins,
                                            punched_at__gte=min(starts),
                                            punched_at__lte=max(ends))
-          .values_list("raw_pin", "punched_at"))
-    for pin, punched_at in qs:
-        times[pin].append(punched_at)
+          .values_list("owner_key", "raw_pin", "punched_at"))
+    for owner_key, pin, punched_at in qs:
+        person = (owner_key if scoped else None, pin)
+        if person not in enrollee_by_pin:
+            continue
+        times[person].append(punched_at)
         if need_days:
-            counts[(pin, boundary.work_date(punched_at, enrollee_by_pin.get(pin)))] += 1
+            counts[(person, boundary.work_date(punched_at, enrollee_by_pin[person]))] += 1
     return {"counts": counts, "times": times}
 
 
-def _mark_soft_duplicates(fresh: list[PunchCandidate], existing: dict[str, list[datetime]],
+def _mark_soft_duplicates(fresh: list[PunchCandidate], existing: dict[Any, list[datetime]],
                           window: timedelta, result: IngestResult) -> list[PunchCandidate]:
     action = settings.DEDUPE_WINDOW_ACTION or "flag"
-    accepted: dict[str, list[datetime]] = defaultdict(list)
+    accepted: dict[Any, list[datetime]] = defaultdict(list)
     out: list[PunchCandidate] = []
     for c in fresh:
         assert c.punched_at is not None
         near = any(abs(c.punched_at - t) <= window
-                   for t in existing.get(c.pin, []) + accepted[c.pin])
+                   for t in existing.get(c.person, []) + accepted[c.person])
         if near:
             result.soft_duplicates += 1
             if action == "skip":
                 continue
             c.flags.add("duplicate")
         else:
-            accepted[c.pin].append(c.punched_at)
+            accepted[c.person].append(c.punched_at)
         out.append(c)
     return out
 
@@ -257,7 +290,14 @@ def _update_last_punch(created: list[Any]) -> None:
 
 
 def _emit_events(result: IngestResult, device: Any) -> None:
-    created = result.created
+    groups: dict[Any, list[Any]] = defaultdict(list)
+    for punch in result.created:  # batch events must never mix owners
+        groups[punch.owner_key if owners.enabled() else None].append(punch)
+    for created in groups.values():
+        _emit_batch(result, created, device)
+
+
+def _emit_batch(result: IngestResult, created: list[Any], device: Any) -> None:
     limit = settings.PUNCH_EVENT_BATCH_LIMIT
     per_punch = limit is None or len(created) <= limit
     if per_punch:
@@ -269,7 +309,9 @@ def _emit_events(result: IngestResult, device: Any) -> None:
                 emit("punch_flagged", {**body, "flags": interesting}, punch=punch,
                      flags=interesting)
     dev = device or (created[0].device if created else None)
-    date_range = result.date_range
+    people = {p.enrollee_id for p in created}
+    dates = [d for enrollee_id, d in result.affected if enrollee_id in people]
+    date_range = (min(dates), max(dates)) if dates else None
     batch_body = {
         "count": len(created),
         "duplicates": result.duplicates,
@@ -279,6 +321,8 @@ def _emit_events(result: IngestResult, device: Any) -> None:
         "last_punch_at": created[-1].punched_at.isoformat(),
         "batch_id": str(result.batch_id),
     }
+    if owners.enabled():
+        batch_body["owner_key"] = created[0].owner_key
     emit("punches_received", batch_body, punches=created, device=dev)
     late = any(p.has_flag("late_sync") for p in created)
     if len(created) >= settings.BACKLOG_SIGNAL_THRESHOLD or late:
@@ -292,13 +336,21 @@ def _emit_events(result: IngestResult, device: Any) -> None:
 PROCESS_CHUNK = 500
 
 
-def schedule_processing(pairs: Iterable[tuple[int, date]]) -> None:
-    """Queue attendance processing for (enrollee_pk, work_date) pairs via the task backend."""
-    if not settings.ATTENDANCE_PROCESSOR or not settings.PROCESS_ON_INGEST:
+def schedule_processing(pairs: Iterable[tuple[int, date]], *, force: bool = False,
+                        create_empty: bool = False) -> None:
+    """Queue attendance processing for (enrollee_pk, work_date) pairs via the task backend.
+
+    ``force`` ignores ``PROCESS_ON_INGEST`` (corrections always take effect);
+    ``create_empty`` also creates days without punches.
+    """
+    if not settings.ATTENDANCE_PROCESSOR or not (settings.PROCESS_ON_INGEST or force):
         return
     from ..tasks.backends import enqueue
 
     items = sorted({(int(e), d.isoformat()) for e, d in pairs})
     for i in range(0, len(items), PROCESS_CHUNK):
-        enqueue("fingerprint_attendance.tasks.jobs.process_attendance",
-                [list(p) for p in items[i:i + PROCESS_CHUNK]])
+        chunk = [list(p) for p in items[i:i + PROCESS_CHUNK]]
+        if create_empty:
+            enqueue("fingerprint_attendance.tasks.jobs.process_attendance", chunk, True)
+        else:
+            enqueue("fingerprint_attendance.tasks.jobs.process_attendance", chunk)

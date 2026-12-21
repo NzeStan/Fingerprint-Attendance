@@ -266,6 +266,10 @@ SETTINGS_SPEC: tuple[Setting, ...] = (
     _S("EMPLOYEE_LOOKUP_FIELD", "pk", T.STR,
        "Employee field the API accepts to identify an employee when creating enrollees.",
        "Identity"),
+    _S("OWNER_RESOLVER", None, T.PATH,
+       "``BaseOwnerResolver`` subclass returning an opaque owner key for a device serial "
+       "number, an enrollee or a request. Turns on owner scoping; ``None`` = no scoping.",
+       "Identity", nullable=True),
     # ------------------------------------------------------------------ pins
     _S("PIN_GENERATOR", "sequential", T.PATH,
        "``callable(employee) -> str`` producing a device PIN. Aliases: ``sequential``, "
@@ -502,6 +506,24 @@ SETTINGS_SPEC: tuple[Setting, ...] = (
        "Absences for a date are only generated after this local time.", "Processing"),
     _S("RECOMPUTE_ON_CALENDAR_CHANGE", True, T.BOOL,
        "Recompute days when holidays, leave or schedules change.", "Processing"),
+    _S("ATTENDANCE_ZONE_RESOLVER", None, T.PATH,
+       "Computes each person's days in their own timezone: ``site`` uses the timezone of their "
+       "device group, or give ``callable(enrollee, default) -> ZoneInfo | str | None``. "
+       "``None`` uses one timezone (``ATTENDANCE_TIMEZONE``) for everyone.", "Processing",
+       nullable=True, aliases={"site": f"{P}.processing.boundaries.site_zone"}),
+    _S("POLICY_GROUP_RESOLVER", None, T.PATH,
+       "``callable(enrollee, work_date) -> str | None`` giving the group key that selects an "
+       "``AttendancePolicy`` with scope ``group``.", "Processing", nullable=True),
+    _S("POLICY_CUSTOM_RULES", {}, T.DICT,
+       "``{name: \"dotted.callable\"}`` credit rules a policy may name in ``custom_rule``; each "
+       "is ``callable(ctx, policy, credit) -> Decimal``.", "Processing"),
+    # ------------------------------------------------------------------ adjustments
+    _S("APPROVAL_BACKEND", f"{P}.approvals.PermissionApprovalBackend", T.PATH,
+       "``BaseApprovalBackend`` deciding who may approve, reject or cancel adjustments, or "
+       "routing them through your own workflow.", "Adjustments"),
+    _S("IMPORT_MAX_BYTES", 5242880, T.INT, "Largest file accepted by attendance imports.",
+       "Adjustments"),
+    _S("IMPORT_MAX_ROWS", 5000, T.INT, "Most rows accepted in one import file.", "Adjustments"),
     # ------------------------------------------------------------------ calendar
     _S("CALENDAR_PROVIDER", f"{P}.calendar.providers.DefaultCalendarProvider", T.PATH,
        "``BaseCalendarProvider`` resolving day types.", "Calendar"),
@@ -530,6 +552,13 @@ SETTINGS_SPEC: tuple[Setting, ...] = (
        "``{device_group_name: [weekdays]}`` overrides for enrollees in that group.", "Calendar"),
     _S("LEAVE_PROVIDER", f"{P}.calendar.providers.NullLeaveProvider", T.PATH,
        "``BaseLeaveProvider`` connecting your HR/leave system.", "Calendar"),
+    _S("ABSENCE_PROVIDER", f"{P}.calendar.absences.NullAbsenceProvider", T.PATH,
+       "``BaseAbsenceProvider`` returning approved absences with type, credit, paid flag and "
+       "reference. Wins over ``LEAVE_PROVIDER`` on the same date.", "Calendar"),
+    _S("ROSTER_DEFINES_WORKDAYS", False, T.BOOL,
+       "Let shifts decide working days: a rostered weekend day becomes a working day and a day "
+       "without a shift is a day off. People without any roster keep the calendar's days.",
+       "Calendar"),
     _S("SCHEDULE_PROVIDER", "settings", T.PATH,
        "``BaseScheduleProvider``. Aliases ``settings`` (``DEFAULT_SCHEDULE``), ``database`` "
        "(WorkSchedule/ShiftAssignment models).", "Calendar",
@@ -570,7 +599,8 @@ SETTINGS_SPEC: tuple[Setting, ...] = (
        "``callable(event, payload) -> list[str]`` of channel group names.", "Realtime"),
     _S("REALTIME_EVENTS",
        ["punch_received", "device_online", "device_offline", "backlog_synced",
-        "enrollment_completed", "command_failed"],
+        "enrollment_completed", "command_failed", "attendance_computed", "adjustment_created",
+        "adjustment_approved", "adjustment_rejected", "period_locked", "period_unlocked"],
        T.LIST, "Events broadcast to WebSocket clients.", "Realtime"),
     _S("REALTIME_CONSUMER_PERMISSION", f"{P}.realtime.backends.staff_only", T.PATH,
        "``callable(scope) -> bool`` deciding who may subscribe.", "Realtime"),

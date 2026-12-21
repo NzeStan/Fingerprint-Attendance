@@ -20,6 +20,7 @@ from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 
+from .. import owners
 from ..conf import settings
 from ..constants import DeviceStatus, EventLogType
 from ..exceptions import DeviceRejected
@@ -111,7 +112,8 @@ def _log_parse_errors(ctx: ADMSContext, table: str, errors: list[Any]) -> None:
     from ..models import DeviceEventLog
 
     DeviceEventLog.objects.bulk_create([
-        DeviceEventLog(device=ctx.device, event_type=EventLogType.PARSE_ERROR,
+        DeviceEventLog(device=ctx.device, owner_key=ctx.device.owner_key,
+                       event_type=EventLogType.PARSE_ERROR,
                        message=f"{table} line {e.line_no}: {e.error}", data=e.as_dict())
         for e in errors[:200]
     ])
@@ -164,14 +166,15 @@ def _handle_operlog_batch(ctx: ADMSContext, batch: Any) -> None:
 
     if settings.ADMS_STORE_OPERLOG_EVENTS and batch.oplogs:
         DeviceEventLog.objects.bulk_create([
-            DeviceEventLog(device=ctx.device, event_type=EventLogType.OPERLOG,
+            DeviceEventLog(device=ctx.device, owner_key=ctx.device.owner_key,
+                           event_type=EventLogType.OPERLOG,
                            op_code=o.op_type[:16], message=redact(o.raw)[:500],
                            data={"admin": o.admin, "objects": o.objects, "time": o.raw_time})
             for o in batch.oplogs
         ])
     if batch.users:
-        known = {e.device_pin: e for e in
-                 Enrollee.objects.filter(device_pin__in=[u.pin for u in batch.users])}
+        known = {e.device_pin: e for e in owners.peers(
+            Enrollee.objects.filter(device_pin__in=[u.pin for u in batch.users]), ctx.device)}
         for user in batch.users:
             enrollee = known.get(user.pin)
             if enrollee is not None and enrollee.is_active:

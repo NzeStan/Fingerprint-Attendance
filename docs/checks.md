@@ -28,7 +28,9 @@ Run `python manage.py check`. IDs are stable.
 | `fpa.E022` | invalid `DEFAULT_SCHEDULE` |
 | `fpa.E023` | `PIN_MAX_LENGTH` below 1 |
 | `fpa.E024` | `holidays` provider needs the package and `HOLIDAYS_COUNTRY` |
+| `fpa.E025` | a `POLICY_CUSTOM_RULES` entry cannot be imported or is not callable |
 | `fpa.W001` | templates stored unencrypted |
 | `fpa.W002` | unknown key in `FINGERPRINT_ATTENDANCE` (typo?) |
 | `fpa.W003` | webhooks enabled without a signing secret |
 | `fpa.W004` | tokens required together with auto-registration |
+| `fpa.W005` | `OWNER_RESOLVER` is set but some rows have no owner (database check: runs during `migrate` and `check --database default`) |

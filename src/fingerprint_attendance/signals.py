@@ -51,6 +51,12 @@ backlog_synced = Signal()  # device, count, start_date, end_date
 # attendance
 attendance_computed = Signal()  # attendance_day
 calendar_changed = Signal()  # start_date, end_date, enrollee_ids
+adjustment_created = Signal()  # adjustment
+adjustment_approved = Signal()  # adjustment
+adjustment_rejected = Signal()  # adjustment
+adjustment_status_changed = Signal()  # adjustment, old_status, new_status
+period_locked = Signal()  # period
+period_unlocked = Signal()  # period
 
 # consent
 consent_given = Signal()  # consent, enrollee

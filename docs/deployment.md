@@ -58,7 +58,8 @@ punch lookups by enrollee/device/PIN and time, the command queue, and retry scan
 ## Time
 
 `USE_TZ=True` is required. Set `TIME_ZONE` or `DEFAULT_DEVICE_TIMEZONE` to where most devices
-are, and give devices in other zones their own `timezone`. Keep server clocks on NTP. Server
+are, and give devices in other zones (or their device group) their own `timezone`. To compute
+days in each site's local time, see [time zones](policies.md#time-zones). Keep server clocks on NTP. Server
 time is the reference for drift detection.
 
 ## Checklist

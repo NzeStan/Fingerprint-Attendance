@@ -12,6 +12,8 @@ def default_dedupe_key(candidate: PunchCandidate) -> str:
     serial = candidate.device.serial_number if candidate.device is not None else "-"
     assert candidate.punched_at is not None
     stamp = candidate.punched_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if candidate.device is None and candidate.owner_key:
+        serial = f"{candidate.owner_key}|-"  # the same PIN may exist for several owners
     return f"{serial}|{candidate.pin}|{stamp}"
 
 

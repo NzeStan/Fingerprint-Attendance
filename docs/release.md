@@ -1,5 +1,8 @@
 # Release checklist
 
+Publishing to PyPI cannot be undone: a version number can never be used again. Work through
+the list in order.
+
 1. `nox` is green (lint, mypy, full matrix, coverage ≥ 90%).
 2. `python scripts/gen_settings_docs.py` produces no diff.
 3. `python -m django makemigrations --check --dry-run` (with `tests.settings`) reports no changes.

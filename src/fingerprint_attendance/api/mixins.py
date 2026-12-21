@@ -6,6 +6,7 @@ from typing import Any
 
 from rest_framework.settings import api_settings
 
+from .. import owners
 from ..conf import import_object, settings
 from .filters import get_filter_backends
 from .permissions import HasPerms
@@ -51,6 +52,8 @@ class ConfigurableViewSetMixin:
     action_permissions: dict[str, tuple[str, ...]] = {}
     filter_spec: dict[str, tuple[str, str]] = {}
     pagination_setting = "API_PAGINATION_CLASS"
+    #: lookup of the owner key, for querysets of models the package does not know
+    owner_lookup: str | None = None
 
     def get_serializer_class(self) -> Any:
         overrides = settings.SERIALIZER_OVERRIDES or {}
@@ -95,12 +98,19 @@ class ConfigurableViewSetMixin:
         return self._fpa_paginator
 
     def filter_queryset(self, queryset: Any) -> Any:
+        queryset = owners.scope_request(queryset, self.request,  # type: ignore[attr-defined]
+                                        lookup=self.owner_lookup)
         for backend in get_filter_backends():
             queryset = backend().filter_queryset(self.request, queryset, self)  # type: ignore[attr-defined]
         return queryset
 
     def get_exception_handler(self) -> Any:
         return resolve_exception_handler()
+
+    @property
+    def owner(self) -> Any:
+        """What the caller may see: ``owners.ALL_OWNERS`` when scoping is off."""
+        return owners.request_owner(self.request)  # type: ignore[attr-defined]
 
     @property
     def actor(self) -> Any:

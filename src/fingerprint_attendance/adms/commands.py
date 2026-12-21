@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from .. import owners
 from ..utils.timeutils import device_zone, now, zk_encode_time
 
 if TYPE_CHECKING:
@@ -147,6 +148,8 @@ def build_delete_user(adapter: ADMSProtocolAdapter, device: Device, p: dict[str,
 
 def build_add_template(adapter: ADMSProtocolAdapter, device: Device, p: dict[str, Any]) -> str:
     b64, template = _template_b64(p)
+    if not owners.same_owner(device, template.enrollee):
+        raise CommandBuildError("the device and the template belong to different owners")
     pin = clean(p.get("pin") or template.enrollee.device_pin)
     finger = int(template.finger_index)
     if adapter.supports_biodata(device):

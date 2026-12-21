@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
+from .. import owners
 from ..conf import settings
 from ..utils.logging import get_logger
 
@@ -35,13 +37,24 @@ def _safe(value: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(value))[:80]
 
 
+def owner_group(owner_key: str, name: str) -> str:
+    """Channel group carrying only one owner's share of ``name``. Hashed, so that no choice of
+    owner key or group name can produce another owner's group."""
+    digest = hashlib.sha256(f"{owner_key}|{name}".encode()).hexdigest()[:40]
+    return f"fpa.o.{digest}"
+
+
 class BaseRealtimeBackend:
     def broadcast(self, event: str, payload: dict[str, Any]) -> None:
         raise NotImplementedError
 
     def group_names(self, event: str, payload: dict[str, Any]) -> list[str]:
         builder = settings.import_("REALTIME_GROUP_NAME_BUILDER")
-        return list(builder(event, payload))
+        names = list(builder(event, payload))
+        owner_key = payload.get("owner_key") if owners.enabled() else None
+        if owner_key:
+            names += [owner_group(str(owner_key), name) for name in names]
+        return names
 
 
 class NullRealtimeBackend(BaseRealtimeBackend):

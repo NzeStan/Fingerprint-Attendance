@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 #: Names are defined once here so the distribution / app label can be changed in one place.
 DISTRIBUTION_NAME = "django-fingerprint-attendance"

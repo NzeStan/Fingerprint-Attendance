@@ -91,8 +91,27 @@ for _key, _label in (
     ("worked_on_holiday", "Worked on a holiday"),
     ("on_leave", "On leave"),
     ("off", "Non-working day"),
+    ("official_duty", "Official duty"),
+    ("training", "Training"),
+    ("remote_work", "Remote work"),
+    ("half_day", "Half day"),
 ):
     attendance_statuses.register(_key, _label)
+
+# --------------------------------------------------------------------------- adjustments
+#: ``status`` and ``credit`` are the defaults when a request gives none; ``absence=True``
+#: counts the days as an absence of that type in summaries. Types without a ``status`` only
+#: take effect through the values the request contains.
+adjustment_types = Registry("adjustment_types")
+adjustment_types.register("sick", "Sick", status="on_leave", credit="1", absence=True)
+adjustment_types.register("official_duty", "Official duty", status="official_duty", credit="1")
+adjustment_types.register("training", "Training", status="training", credit="1")
+adjustment_types.register("remote_work", "Remote work", status="remote_work", credit="1")
+adjustment_types.register("half_day", "Half day", status="half_day", credit="0.5")
+adjustment_types.register("device_fault", "Device fault")
+adjustment_types.register("missed_clock_out", "Missed clock-out")
+adjustment_types.register("manual_correction", "Manual correction")
+adjustment_types.register("other", "Other")
 
 # --------------------------------------------------------------------------- punches
 punch_sources = Registry("punch_sources")
@@ -107,6 +126,7 @@ punch_flags.register("late_sync", "Synced late")
 punch_flags.register("duplicate", "Soft duplicate", exclude_from_processing=True)
 punch_flags.register("manual", "Manual entry")
 punch_flags.register("pending_device", "From an unapproved device")
+punch_flags.register("locked_period", "Received after its period was locked")
 
 punch_states = Registry("punch_states")
 for _key, _label in (

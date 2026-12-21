@@ -10,6 +10,7 @@ from typing import Any
 
 from django.db.models import QuerySet
 
+from .. import owners
 from ..conf import settings
 from ..constants import DeviceStatus
 
@@ -76,7 +77,25 @@ class CallableStrategy(BaseSyncStrategy):
         return self.func(enrollee)
 
 
+class OwnerGuard(BaseSyncStrategy):
+    """Keeps any strategy inside one owner: people never reach another owner's devices."""
+
+    def __init__(self, inner: BaseSyncStrategy) -> None:
+        self.inner = inner
+
+    def devices_for(self, enrollee: Any) -> QuerySet:
+        return owners.peers(self.inner.devices_for(enrollee), enrollee)
+
+    def enrollees_for(self, device: Any) -> QuerySet:
+        return owners.peers(self.inner.enrollees_for(device), device)
+
+
 def get_sync_strategy() -> BaseSyncStrategy:
+    strategy = _configured_strategy()
+    return OwnerGuard(strategy) if owners.enabled() else strategy
+
+
+def _configured_strategy() -> BaseSyncStrategy:
     obj = settings.import_("SYNC_STRATEGY")
     if isinstance(obj, type):
         return obj()

@@ -20,15 +20,23 @@ from django.utils.translation import gettext_lazy as _
 
 from ..constants import (
     FINGER_NAMES,
+    AdjustmentSource,
+    AdjustmentStatus,
     CommandStatus,
     ConnectionState,
     ConsentState,
+    DayOrigin,
     DeliveryStatus,
     DeviceMode,
     DeviceStatus,
     EventLogType,
     HolidayScope,
+    ImportKind,
+    ImportStatus,
+    PeriodStatus,
+    PolicyScope,
     Privilege,
+    RoundingMode,
     SessionStatus,
     SyncStatus,
     TemplateSource,
@@ -41,6 +49,16 @@ USER_MODEL = dj_settings.AUTH_USER_MODEL
 
 class ImmutableRecordError(Exception):
     """Raised when code tries to modify an immutable raw record."""
+
+
+class OwnedModel(models.Model):
+    """Adds the opaque owner key used for scoping (see :mod:`fingerprint_attendance.owners`)."""
+
+    owner_key = models.CharField(_("owner key"), max_length=64, null=True, blank=True,
+                                 db_index=True)
+
+    class Meta:
+        abstract = True
 
 
 class TimeStampedModel(models.Model):
@@ -71,9 +89,13 @@ class DeviceQuerySet(models.QuerySet):
         return self.filter(models.Q(last_seen_at__lt=cutoff) | models.Q(last_seen_at__isnull=True))
 
 
-class AbstractDeviceGroup(TimeStampedModel):
-    name = models.CharField(_("name"), max_length=100, unique=True)
+class AbstractDeviceGroup(OwnedModel, TimeStampedModel):
+    name = models.CharField(_("name"), max_length=100, db_index=True)
     description = models.TextField(_("description"), blank=True)
+    timezone = models.CharField(
+        _("timezone"), max_length=64, blank=True,
+        help_text=_("IANA name of the site. Used by its devices without their own timezone and, "
+                    "with ATTENDANCE_ZONE_RESOLVER, to compute its members' days."))
     metadata = models.JSONField(_("metadata"), default=dict, blank=True)
 
     class Meta:
@@ -86,7 +108,7 @@ class AbstractDeviceGroup(TimeStampedModel):
         return self.name
 
 
-class AbstractDevice(TimeStampedModel):
+class AbstractDevice(OwnedModel, TimeStampedModel):
     serial_number = models.CharField(_("serial number"), max_length=64, unique=True)
     name = models.CharField(_("name"), max_length=100, blank=True)
     groups = models.ManyToManyField(  # type: ignore[var-annotated]
@@ -108,7 +130,8 @@ class AbstractDevice(TimeStampedModel):
                                             blank=True)
     push_version = models.CharField(_("push protocol version"), max_length=32, blank=True)
     timezone = models.CharField(_("timezone"), max_length=64, blank=True,
-                                help_text=_("IANA name; blank uses DEFAULT_DEVICE_TIMEZONE."))
+                                help_text=_("IANA name; blank uses the device group's, then "
+                                            "DEFAULT_DEVICE_TIMEZONE."))
     last_seen_at = models.DateTimeField(_("last seen"), null=True, blank=True, db_index=True)
     last_handshake_at = models.DateTimeField(_("last handshake"), null=True, blank=True)
     last_punch_at = models.DateTimeField(_("last punch"), null=True, blank=True)
@@ -200,10 +223,10 @@ class EnrolleeQuerySet(models.QuerySet):
         return self.filter(is_active=True)
 
 
-class AbstractEnrollee(TimeStampedModel):
+class AbstractEnrollee(OwnedModel, TimeStampedModel):
     employee = EmployeeOneToOneField(related_name="fingerprint_enrollee",
                                      verbose_name=_("employee"))
-    device_pin = models.CharField(_("device PIN"), max_length=24, unique=True)
+    device_pin = models.CharField(_("device PIN"), max_length=24, db_index=True)
     display_name = models.CharField(_("name on device"), max_length=64, blank=True)
     privilege = models.IntegerField(_("device privilege"), choices=Privilege.choices,
                                     default=Privilege.USER)
@@ -232,8 +255,8 @@ class AbstractEnrollee(TimeStampedModel):
         return self.consent_state == ConsentState.GIVEN
 
 
-class AbstractRetiredPin(models.Model):
-    pin = models.CharField(max_length=24, unique=True)
+class AbstractRetiredPin(OwnedModel):
+    pin = models.CharField(max_length=24, db_index=True)
     retired_at = models.DateTimeField(default=timezone.now)
     enrollee_uuid = models.UUIDField(null=True, blank=True)
 
@@ -391,7 +414,7 @@ class AbstractDeviceCommand(TimeStampedModel):
 # --------------------------------------------------------------------------- enrollment
 
 
-class AbstractEnrollmentAgent(TimeStampedModel):
+class AbstractEnrollmentAgent(OwnedModel, TimeStampedModel):
     name = models.CharField(_("name"), max_length=100)
     key_hash = models.CharField(max_length=64, unique=True, editable=False)
     key_prefix = models.CharField(max_length=12, db_index=True, editable=False)
@@ -479,7 +502,7 @@ def decode_flags(value: str) -> list[str]:
     return [f for f in (value or "").split("|") if f]
 
 
-class AbstractPunch(TimeStampedModel):
+class AbstractPunch(OwnedModel, TimeStampedModel):
     """Immutable raw punch. Corrections are PunchAdjustment rows, never edits."""
 
     enrollee = models.ForeignKey(f"{APP}.Enrollee", null=True, blank=True,
@@ -562,7 +585,7 @@ class AbstractPunchAdjustment(TimeStampedModel):
 # --------------------------------------------------------------------------- attendance
 
 
-class AbstractAttendanceDay(TimeStampedModel):
+class AbstractAttendanceDay(OwnedModel, TimeStampedModel):
     enrollee = models.ForeignKey(f"{APP}.Enrollee", on_delete=models.CASCADE,
                                  related_name="attendance_days")
     work_date = models.DateField(db_index=True)
@@ -578,6 +601,23 @@ class AbstractAttendanceDay(TimeStampedModel):
     expected_shift = models.JSONField(null=True, blank=True)
     computed_at = models.DateTimeField(default=timezone.now)
     processor_version = models.CharField(max_length=64, blank=True)
+    credit = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True,
+                                 help_text=_("Attendance credit; empty on days computed before "
+                                             "0.2.0."))
+    worked_minutes = models.PositiveIntegerField(null=True, blank=True)
+    late_minutes = models.PositiveIntegerField(null=True, blank=True)
+    early_leave_minutes = models.PositiveIntegerField(null=True, blank=True)
+    overtime_minutes = models.PositiveIntegerField(null=True, blank=True,
+                                                   help_text=_("Normal working day overtime."))
+    overtime_rest_day_minutes = models.PositiveIntegerField(null=True, blank=True)
+    overtime_holiday_minutes = models.PositiveIntegerField(null=True, blank=True)
+    origin = models.CharField(max_length=16, blank=True, choices=DayOrigin.choices)
+    absence_type = models.CharField(max_length=64, blank=True)
+    absence_credit = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    absence_reference = models.CharField(max_length=100, blank=True)
+    policy = models.ForeignKey(f"{APP}.AttendancePolicy", null=True, blank=True,
+                               on_delete=models.PROTECT, related_name="attendance_days")
+    policy_version = models.CharField(max_length=120, blank=True)
     extra = models.JSONField(default=dict, blank=True)
 
     class Meta:
@@ -589,10 +629,180 @@ class AbstractAttendanceDay(TimeStampedModel):
         return f"{self.enrollee_id} {self.work_date}: {self.status}"
 
 
+class AbstractAttendancePolicy(OwnedModel, TimeStampedModel):
+    """One version of the attendance rules. Versions are never edited: to change a policy,
+    create a new version with its own ``effective_from``."""
+
+    name = models.CharField(max_length=100)
+    scope = models.CharField(max_length=8, choices=PolicyScope.choices,
+                             default=PolicyScope.GLOBAL)
+    target = models.CharField(
+        max_length=100, blank=True,
+        help_text=_("Shift name or schedule id (scope shift), or the key returned by "
+                    "POLICY_GROUP_RESOLVER (scope group)."))
+    version = models.PositiveIntegerField(default=1, editable=False)
+    effective_from = models.DateField(db_index=True)
+    grace_in_minutes = models.PositiveIntegerField(null=True, blank=True,
+                                                   help_text=_("Empty keeps the shift's."))
+    grace_out_minutes = models.PositiveIntegerField(null=True, blank=True,
+                                                    help_text=_("Empty keeps the shift's."))
+    round_in_minutes = models.PositiveIntegerField(default=0)
+    round_in_mode = models.CharField(max_length=8, choices=RoundingMode.choices,
+                                     default=RoundingMode.NEAREST)
+    round_out_minutes = models.PositiveIntegerField(default=0)
+    round_out_mode = models.CharField(max_length=8, choices=RoundingMode.choices,
+                                      default=RoundingMode.NEAREST)
+    unpaid_break_minutes = models.PositiveIntegerField(
+        null=True, blank=True, help_text=_("Deducted from worked time. Empty keeps the shift's."))
+    paid_break_minutes = models.PositiveIntegerField(
+        default=0, help_text=_("Recorded on the day but not deducted."))
+    break_after_minutes = models.PositiveIntegerField(
+        default=0, help_text=_("Deduct the break only when at least this long was worked."))
+    standard_minutes = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text=_("Normal minutes per day for overtime when there is no expected shift."))
+    overtime_after_minutes = models.PositiveIntegerField(
+        default=0, help_text=_("Overtime shorter than this is ignored."))
+    credit_rules = models.JSONField(
+        default=list, blank=True,
+        help_text=_("First match wins, otherwise 0: "
+                    '[{"credit": "1.0", "in_before": "09:30", "min_worked_minutes": 420}]'))
+    credit_non_working_days = models.BooleanField(
+        default=False, help_text=_("Also give credit for work on rest days and holidays (the "
+                                   "time is always counted as overtime)."))
+    custom_rule = models.CharField(
+        max_length=100, blank=True,
+        help_text=_("Name of a callable(ctx, policy, credit) -> Decimal in "
+                    "POLICY_CUSTOM_RULES."))
+    created_by = models.ForeignKey(USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name="+")
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        abstract = True
+        ordering = ("scope", "target", "-effective_from", "-version")
+        verbose_name = _("attendance policy")
+        verbose_name_plural = _("attendance policies")
+
+    def __str__(self) -> str:
+        return self.label
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if not self._state.adding:
+            raise ImmutableRecordError("Policy versions are immutable; create a new version.")
+        super().save(*args, **kwargs)
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} v{self.version}"
+
+
+class AbstractAttendanceAdjustment(OwnedModel, TimeStampedModel):
+    """A request to change one or more attendance days. It takes effect only when approved,
+    and is applied on top of the punches, which never change."""
+
+    enrollee = models.ForeignKey(f"{APP}.Enrollee", on_delete=models.CASCADE,
+                                 related_name="attendance_adjustments")
+    start_date = models.DateField(db_index=True)
+    end_date = models.DateField(db_index=True)
+    adjustment_type = models.CharField(max_length=32, db_index=True)
+    proposed_status = models.CharField(max_length=32, blank=True)
+    credit = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    clock_in = models.TimeField(null=True, blank=True)
+    clock_out = models.TimeField(null=True, blank=True)
+    is_paid = models.BooleanField(null=True, blank=True)
+    reason = models.TextField(blank=True)
+    reference = models.CharField(max_length=100, blank=True)
+    evidence_ref = models.CharField(max_length=500, blank=True,
+                                    help_text=_("Document number or URL; files are not stored."))
+    source = models.CharField(max_length=8, choices=AdjustmentSource.choices,
+                              default=AdjustmentSource.MANUAL)
+    requested_by = models.ForeignKey(USER_MODEL, null=True, blank=True,
+                                     on_delete=models.SET_NULL, related_name="+")
+    status = models.CharField(max_length=10, choices=AdjustmentStatus.choices,
+                              default=AdjustmentStatus.PENDING, db_index=True)
+    decided_by = models.ForeignKey(USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name="+")
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.TextField(blank=True)
+    import_batch = models.ForeignKey(f"{APP}.AttendanceImport", null=True, blank=True,
+                                     on_delete=models.SET_NULL, related_name="adjustments")
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        abstract = True
+        ordering = ("-start_date", "-id")
+        verbose_name = _("attendance adjustment")
+        permissions = [
+            ("approve_attendanceadjustment", "Can approve attendance adjustments"),
+            ("reject_attendanceadjustment", "Can reject attendance adjustments"),
+            ("cancel_attendanceadjustment", "Can cancel attendance adjustments"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.adjustment_type} {self.start_date}..{self.end_date} [{self.status}]"
+
+
+class AbstractAttendancePeriod(OwnedModel, TimeStampedModel):
+    """A date range whose attendance days no longer change while it is locked."""
+
+    name = models.CharField(max_length=100, blank=True)
+    start_date = models.DateField(db_index=True)
+    end_date = models.DateField(db_index=True)
+    status = models.CharField(max_length=8, choices=PeriodStatus.choices,
+                              default=PeriodStatus.LOCKED, db_index=True)
+    locked_at = models.DateTimeField(null=True, blank=True)
+    locked_by = models.ForeignKey(USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                  related_name="+")
+    unlocked_at = models.DateTimeField(null=True, blank=True)
+    unlocked_by = models.ForeignKey(USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
+    note = models.TextField(blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        abstract = True
+        ordering = ("-start_date", "-id")
+        verbose_name = _("attendance period")
+        permissions = [
+            ("lock_attendanceperiod", "Can lock attendance periods"),
+            ("unlock_attendanceperiod", "Can unlock attendance periods"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.name or 'period'} {self.start_date}..{self.end_date} [{self.status}]"
+
+
+class AbstractAttendanceImport(OwnedModel, TimeStampedModel):
+    """An uploaded file after validation: what would be created, and what was rejected."""
+
+    kind = models.CharField(max_length=16, choices=ImportKind.choices)
+    filename = models.CharField(max_length=255, blank=True)
+    file_format = models.CharField(max_length=8, blank=True)
+    status = models.CharField(max_length=10, choices=ImportStatus.choices,
+                              default=ImportStatus.PREVIEW, db_index=True)
+    accepted = models.JSONField(default=list, blank=True)
+    rejected = models.JSONField(default=list, blank=True)
+    uploaded_by = models.ForeignKey(USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
+    committed_by = models.ForeignKey(USER_MODEL, null=True, blank=True,
+                                     on_delete=models.SET_NULL, related_name="+")
+    committed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        abstract = True
+        ordering = ("-created_at", "-id")
+        verbose_name = _("attendance import")
+        permissions = [("import_attendance", "Can import attendance files")]
+
+    def __str__(self) -> str:
+        return f"{self.kind} {self.filename} [{self.status}]"
+
+
 # --------------------------------------------------------------------------- calendar
 
 
-class AbstractHoliday(TimeStampedModel):
+class AbstractHoliday(OwnedModel, TimeStampedModel):
     date = models.DateField(db_index=True)
     name = models.CharField(max_length=200)
     scope = models.CharField(max_length=16, choices=HolidayScope.choices,
@@ -624,8 +834,8 @@ def _default_weekdays() -> list[int]:
     return [0, 1, 2, 3, 4]
 
 
-class AbstractWorkSchedule(TimeStampedModel):
-    name = models.CharField(max_length=100, unique=True)
+class AbstractWorkSchedule(OwnedModel, TimeStampedModel):
+    name = models.CharField(max_length=100, db_index=True)
     start_time = models.TimeField()
     end_time = models.TimeField()
     crosses_midnight = models.BooleanField(default=False)
@@ -650,7 +860,7 @@ class AbstractWorkSchedule(TimeStampedModel):
         super().save(*args, **kwargs)
 
 
-class AbstractShiftAssignment(TimeStampedModel):
+class AbstractShiftAssignment(OwnedModel, TimeStampedModel):
     schedule = models.ForeignKey(f"{APP}.WorkSchedule", on_delete=models.CASCADE,
                                  related_name="assignments")
     enrollee = models.ForeignKey(f"{APP}.Enrollee", null=True, blank=True,
@@ -671,7 +881,7 @@ class AbstractShiftAssignment(TimeStampedModel):
 # --------------------------------------------------------------------------- logs
 
 
-class AbstractDeviceEventLog(models.Model):
+class AbstractDeviceEventLog(OwnedModel):
     device = models.ForeignKey(f"{APP}.Device", null=True, blank=True, on_delete=models.CASCADE,
                                related_name="event_logs")
     event_type = models.CharField(max_length=32, choices=EventLogType.choices, db_index=True)
@@ -690,7 +900,7 @@ class AbstractDeviceEventLog(models.Model):
         return f"{self.event_type} {self.message[:60]}"
 
 
-class AbstractAuditLog(models.Model):
+class AbstractAuditLog(OwnedModel):
     actor = models.ForeignKey(USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                               related_name="+")
     actor_repr = models.CharField(max_length=200, blank=True)
@@ -715,7 +925,7 @@ class AbstractAuditLog(models.Model):
 # --------------------------------------------------------------------------- webhooks
 
 
-class AbstractWebhookEndpoint(TimeStampedModel):
+class AbstractWebhookEndpoint(OwnedModel, TimeStampedModel):
     name = models.CharField(max_length=100)
     url = models.URLField(max_length=500)
     secret = models.CharField(max_length=200, blank=True,

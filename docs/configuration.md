@@ -33,6 +33,7 @@ by Django system checks at startup (IDs `fpa.E0xx` / `fpa.W0xx`, see [System che
 | `EMPLOYEE_MODEL` | `FPA_EMPLOYEE_MODEL` | str | `settings.AUTH_USER_MODEL` | Model enrollees link to (``app_label.Model``). Set before the first migrate, like ``AUTH_USER_MODEL``. |
 | `EMPLOYEE_DISPLAY_FIELD` | `FPA_EMPLOYEE_DISPLAY_FIELD` | str (nullable) | `None` | Employee attribute used as the name sent to devices (``__`` traverses relations), or a dotted path to ``callable(employee) -> str``. ``None`` uses ``get_full_name()``/``str()``. |
 | `EMPLOYEE_LOOKUP_FIELD` | `FPA_EMPLOYEE_LOOKUP_FIELD` | str | `'pk'` | Employee field the API accepts to identify an employee when creating enrollees. |
+| `OWNER_RESOLVER` | `FPA_OWNER_RESOLVER` | path (nullable) | `None` | ``BaseOwnerResolver`` subclass returning an opaque owner key for a device serial number, an enrollee or a request. Turns on owner scoping; ``None`` = no scoping. |
 
 ## Device PIN
 
@@ -175,6 +176,17 @@ by Django system checks at startup (IDs `fpa.E0xx` / `fpa.W0xx`, see [System che
 | `ABSENCE_GENERATION_ENABLED` | `FPA_ABSENCE_GENERATION_ENABLED` | bool | `True` | Allow ``fpa_generate_absences`` / the periodic task to create absent days. |
 | `ABSENCE_CUTOFF_TIME` | `FPA_ABSENCE_CUTOFF_TIME` | time | `23:59` | Absences for a date are only generated after this local time. |
 | `RECOMPUTE_ON_CALENDAR_CHANGE` | `FPA_RECOMPUTE_ON_CALENDAR_CHANGE` | bool | `True` | Recompute days when holidays, leave or schedules change. |
+| `ATTENDANCE_ZONE_RESOLVER` | `FPA_ATTENDANCE_ZONE_RESOLVER` | path (nullable) | `None` | Computes each person's days in their own timezone: ``site`` uses the timezone of their device group, or give ``callable(enrollee, default) -> ZoneInfo \| str \| None``. ``None`` uses one timezone (``ATTENDANCE_TIMEZONE``) for everyone. Aliases: `site`. |
+| `POLICY_GROUP_RESOLVER` | `FPA_POLICY_GROUP_RESOLVER` | path (nullable) | `None` | ``callable(enrollee, work_date) -> str \| None`` giving the group key that selects an ``AttendancePolicy`` with scope ``group``. |
+| `POLICY_CUSTOM_RULES` | `FPA_POLICY_CUSTOM_RULES` | dict | `{}` | ``{name: "dotted.callable"}`` credit rules a policy may name in ``custom_rule``; each is ``callable(ctx, policy, credit) -> Decimal``. |
+
+## Adjustments
+
+| Setting | Env var | Type | Default | Description |
+|---|---|---|---|---|
+| `APPROVAL_BACKEND` | `FPA_APPROVAL_BACKEND` | path | `'fingerprint_attendance.approvals.PermissionApprovalBackend'` | ``BaseApprovalBackend`` deciding who may approve, reject or cancel adjustments, or routing them through your own workflow. |
+| `IMPORT_MAX_BYTES` | `FPA_IMPORT_MAX_BYTES` | int | `5242880` | Largest file accepted by attendance imports. |
+| `IMPORT_MAX_ROWS` | `FPA_IMPORT_MAX_ROWS` | int | `5000` | Most rows accepted in one import file. |
 
 ## Calendar
 
@@ -189,6 +201,8 @@ by Django system checks at startup (IDs `fpa.E0xx` / `fpa.W0xx`, see [System che
 | `WEEKEND_DAYS` | `FPA_WEEKEND_DAYS` | int_list | `[5, 6]` | Weekend weekdays (Monday=0). |
 | `WEEKEND_DAYS_BY_GROUP` | `FPA_WEEKEND_DAYS_BY_GROUP` | dict | `{}` | ``{device_group_name: [weekdays]}`` overrides for enrollees in that group. |
 | `LEAVE_PROVIDER` | `FPA_LEAVE_PROVIDER` | path | `'fingerprint_attendance.calendar.providers.NullLeaveProvider'` | ``BaseLeaveProvider`` connecting your HR/leave system. |
+| `ABSENCE_PROVIDER` | `FPA_ABSENCE_PROVIDER` | path | `'fingerprint_attendance.calendar.absences.NullAbsenceProvider'` | ``BaseAbsenceProvider`` returning approved absences with type, credit, paid flag and reference. Wins over ``LEAVE_PROVIDER`` on the same date. |
+| `ROSTER_DEFINES_WORKDAYS` | `FPA_ROSTER_DEFINES_WORKDAYS` | bool | `False` | Let shifts decide working days: a rostered weekend day becomes a working day and a day without a shift is a day off. People without any roster keep the calendar's days. |
 | `SCHEDULE_PROVIDER` | `FPA_SCHEDULE_PROVIDER` | path | `'settings'` | ``BaseScheduleProvider``. Aliases ``settings`` (``DEFAULT_SCHEDULE``), ``database`` (WorkSchedule/ShiftAssignment models). Aliases: `settings`, `database`. |
 | `DEFAULT_SCHEDULE` | `FPA_DEFAULT_SCHEDULE` | dict (nullable) | `None` | Fixed schedule, e.g. ``{"start": "09:00", "end": "17:00", "grace_in_minutes": 10}``. ``None`` = no expected shift (no late/early statuses). |
 | `SCHEDULE_MODELS_ENABLED` | `FPA_SCHEDULE_MODELS_ENABLED` | bool | `False` | Expose WorkSchedule/ShiftAssignment in the API and admin. |
@@ -220,7 +234,7 @@ by Django system checks at startup (IDs `fpa.E0xx` / `fpa.W0xx`, see [System che
 |---|---|---|---|---|
 | `REALTIME_BACKEND` | `FPA_REALTIME_BACKEND` | path | `'none'` | Broadcast backend. Aliases ``none``, ``channels``. Aliases: `none`, `channels`. |
 | `REALTIME_GROUP_NAME_BUILDER` | `FPA_REALTIME_GROUP_NAME_BUILDER` | path | `'fingerprint_attendance.realtime.backends.default_group_names'` | ``callable(event, payload) -> list[str]`` of channel group names. |
-| `REALTIME_EVENTS` | `FPA_REALTIME_EVENTS` | list | `['punch_received', 'device_online', 'device_offline', 'backlog_synced', 'enrollment_completed', 'command_failed']` | Events broadcast to WebSocket clients. |
+| `REALTIME_EVENTS` | `FPA_REALTIME_EVENTS` | list | `['punch_received', 'device_online', 'device_offline', 'backlog_synced', 'enrollment_completed', 'command_failed', 'attendance_computed', 'adjustment_created', 'adjustment_approved', 'adjustment_rejected', 'period_locked', 'period_unlocked']` | Events broadcast to WebSocket clients. |
 | `REALTIME_CONSUMER_PERMISSION` | `FPA_REALTIME_CONSUMER_PERMISSION` | path | `'fingerprint_attendance.realtime.backends.staff_only'` | ``callable(scope) -> bool`` deciding who may subscribe. |
 
 ## Webhooks

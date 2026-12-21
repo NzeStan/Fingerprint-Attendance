@@ -28,12 +28,19 @@ model instances listed.
 | `punches_received` | `punches`, `device` |
 | `punch_flagged` | `punch`, `flags` |
 | `backlog_synced` | `device`, `count`, `start_date`, `end_date` |
-| `attendance_computed` | `attendance_day` |
+| `attendance_computed` (a day was computed or recomputed) | `attendance_day` |
+| `adjustment_created`, `adjustment_approved`, `adjustment_rejected` | `adjustment` |
+| `adjustment_status_changed` (every decision, also cancelling) | `adjustment`, `old_status`, `new_status` |
+| `period_locked`, `period_unlocked` | `period` |
 | `calendar_changed` | `start_date`, `end_date`, `enrollee_ids` |
 | `consent_given`, `consent_withdrawn` | `consent`, `enrollee` |
 
 Batches larger than `PUNCH_EVENT_BATCH_LIMIT` emit only the batch events
 (`punches_received`, `backlog_synced`).
+
+With [`OWNER_RESOLVER`](owners.md) set, every payload has an `owner_key`, and webhooks and
+realtime clients only receive the events of their own owner. The `attendance_computed`,
+`adjustment_*` and `period_*` payloads always have the key (`null` without scoping).
 
 Register your own event names with `events.register_event("my_event")`.
 
@@ -64,7 +71,8 @@ Headers: `X-FPA-Event`, `X-FPA-Delivery`, `X-FPA-Timestamp`, and
 `X-FPA-Signature: sha256=HMAC(secret, "<timestamp>.<body>")`. Failed deliveries retry with
 exponential backoff (`WEBHOOK_MAX_RETRIES`, `WEBHOOK_RETRY_BACKOFF`), and every attempt is
 logged in `webhook-deliveries/`. `WEBHOOK_EVENTS` is a global allowlist, and endpoints can
-subscribe to a subset.
+subscribe to a subset. An endpoint that subscribes to nothing in particular receives every event,
+including those added by later releases.
 
 Verifying in a receiver:
 

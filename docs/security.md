@@ -22,6 +22,8 @@ data subject requests. This page is not legal advice.
 | Audit log | Template reads/stores/deletes, consent changes, enrollee lifecycle, dangerous commands (clear, reboot, raw), key rotation, retention runs and more. |
 | PIN hygiene | Retired PINs are never reissued (unless `PIN_REUSE_ALLOWED`), so old punches are never attributed to a new person. |
 | Device access | Approval workflow, IP allowlists, trusted proxies, optional tokens, rate limits, size limits (see [ADMS setup](adms-setup.md)). |
+| Separate owners | With `OWNER_RESOLVER`, the API, exports, sync, webhooks and realtime events are limited to one owner, and a caller or record without an owner sees or sends nothing ([details](owners.md)). |
+| Spreadsheets | Imports are limited in size and rows, and only ever create pending requests. Exports neutralise formulas. |
 | API access | Admin-only by default, model permissions on dangerous actions, and configurable authentication and throttling. |
 
 ## Supporting data subject rights
@@ -39,4 +41,6 @@ data subject requests. This page is not legal advice.
 - Keep `TEMPLATE_ENCRYPTION_KEYS` in a secret manager, not in the repository.
 - Put ADMS endpoints behind a reverse proxy with IP restrictions (see
   [deployment](deployment.md)), because many devices only speak plain HTTP.
+- Anyone with `approve_attendanceadjustment` can approve their own request by default. Use an
+  `APPROVAL_BACKEND` to require a second person.
 - Restrict `view_template_data`, `send_raw_command` and `clear_device_data` to very few people.

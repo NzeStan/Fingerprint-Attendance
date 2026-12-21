@@ -8,10 +8,21 @@ from typing import Any
 from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 
-from .models import Device, Enrollee, Holiday, ShiftAssignment, WorkSchedule
+from . import locks, owners
+from .models import AttendanceDay, Device, Enrollee, Holiday, ShiftAssignment, WorkSchedule
+from .models.abstract import OwnedModel
 from .utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+@receiver(pre_save, dispatch_uid="fpa_fill_owner")
+def _fill_owner(sender: Any, instance: Any, **kwargs: Any) -> None:
+    if issubclass(sender, OwnedModel) and not kwargs.get("raw"):
+        if kwargs.get("update_fields") is None:
+            owners.fill_owner(instance)
+        if sender is AttendanceDay:
+            locks.guard_day_save(instance)
 
 
 @receiver(pre_delete, sender=Enrollee, dispatch_uid="fpa_enrollee_pre_delete")
@@ -79,6 +90,9 @@ def _holiday_enrollees(instance: Any) -> list[int] | None:
     if instance.scope == HolidayScope.DEVICE_GROUP and instance.device_group_id:
         return list(Enrollee.objects.filter(groups=instance.device_group_id)
                     .values_list("pk", flat=True))
+    if owners.enabled():
+        return list(Enrollee.objects.filter(owner_key=instance.owner_key, owner_key__isnull=False)
+                    .values_list("pk", flat=True))
     return None
 
 
@@ -100,7 +114,8 @@ def _holiday_changed(sender: Any, instance: Any, **kwargs: Any) -> None:
         dates |= set(_holiday_dates(instance, old))
     enrollees = _holiday_enrollees(instance)
     for day in sorted(dates):
-        calendar_changed(day, day, enrollee_ids=enrollees, reason=f"holiday {instance.name}")
+        calendar_changed(day, day, enrollee_ids=enrollees, reason=f"holiday {instance.name}",
+                         owner_key=instance.owner_key)
 
 
 def _assignment_scope(assignment: Any) -> tuple[date, date, list[int]]:
@@ -124,7 +139,8 @@ def _assignment_changed(sender: Any, instance: Any, **kwargs: Any) -> None:
 
     start, end, ids = _assignment_scope(instance)
     if ids and start <= end:
-        calendar_changed(start, end, enrollee_ids=ids, reason="shift assignment changed")
+        calendar_changed(start, end, enrollee_ids=ids, reason="shift assignment changed",
+                         owner_key=instance.owner_key)
 
 
 @receiver(post_save, sender=WorkSchedule, dispatch_uid="fpa_schedule_saved")
@@ -139,4 +155,5 @@ def _schedule_changed(sender: Any, instance: Any, created: bool, **kwargs: Any) 
             # bound very old assignments to the last 400 days
             start = max(start, end - timedelta(days=400))
             calendar_changed(start, end, enrollee_ids=ids,
-                             reason=f"schedule {instance.name} changed")
+                             reason=f"schedule {instance.name} changed",
+                             owner_key=instance.owner_key)

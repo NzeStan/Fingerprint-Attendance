@@ -9,8 +9,10 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
+from .. import owners
 from ..conf import settings
 from ..constants import ConnectionState
+from ..exceptions import NotAllowed
 from ..ingestion.candidates import PunchCandidate
 from ..ingestion.pipeline import IngestResult, ingest_punches
 from ..utils.logging import get_logger
@@ -84,6 +86,8 @@ def sync_device(device: Any, *, adapter: BasePullAdapter | None = None,
     from ..sync.strategies import get_sync_strategy
     from .base import PulledTemplate, PulledUser
 
+    if owners.enabled() and not device.owner_key:
+        raise NotAllowed("the owner of this device is unknown", code="owner_unresolved")
     summary = {"users": 0, "templates": 0, "deleted": 0}
     conn = adapter or adapter_for(device)
     with conn:
@@ -109,8 +113,8 @@ def sync_device(device: Any, *, adapter: BasePullAdapter | None = None,
             for t in templates:
                 mark_present(device, enrollee, template=t)
         if remove_extra:
-            known = set(Enrollee.objects.filter(is_active=True).values_list("device_pin",
-                                                                            flat=True))
+            known = set(owners.peers(Enrollee.objects.filter(is_active=True), device)
+                        .values_list("device_pin", flat=True))
             for pin in on_device - known:
                 conn.delete_user(pin)
                 summary["deleted"] += 1

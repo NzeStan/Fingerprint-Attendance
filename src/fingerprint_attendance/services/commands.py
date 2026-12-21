@@ -18,7 +18,7 @@ from typing import Any
 from django.db import connection, transaction
 from django.db.models import Q
 
-from .. import payloads
+from .. import owners, payloads
 from ..adms.adapter import CommandResult, get_adapter
 from ..adms.commands import CommandBuildError, command_registry
 from ..conf import settings
@@ -299,6 +299,8 @@ def retry_command(command: Any, *, by: Any = None) -> Any:
                               CommandStatus.CANCELLED):
         raise NotAllowed(f"only failed/expired/cancelled commands can be retried "
                          f"(status {command.status})")
+    if command.enrollee_id and not command.command_type.startswith("delete"):
+        owners.require_same_owner(command.device, command.enrollee)
     ttl = expiry_for(command.command_type)
     command.status = CommandStatus.PENDING
     command.attempts = 0

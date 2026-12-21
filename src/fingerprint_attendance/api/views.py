@@ -6,18 +6,23 @@ from datetime import date
 from typing import Any
 
 from django.db.models import Count
-from django.http import Http404
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .. import models, services
+from .. import models, owners, services
 from ..conf import settings
+from ..exceptions import PeriodLocked
+from ..locks import LockBook
 from ..sync.engine import sync_status_for_device, sync_status_for_enrollee
+from ..utils.tabular import CSV_TYPE, XLSX_TYPE
 from . import serializers as s
+from .filters import apply_filters
 from .mixins import ConfigurableViewSetMixin
 from .schema import OpenApiParameter, extend_schema
 
@@ -27,6 +32,10 @@ P = "fingerprint_attendance"
 class BaseViewSet(ConfigurableViewSetMixin, viewsets.GenericViewSet):
     lookup_field = "uuid"
     lookup_url_kwarg = "id"
+
+    def read(self, serializer_class: Any, request: Any) -> Any:
+        """An input serializer that knows the request (related ids are scoped by owner)."""
+        return serializer_class(data=request.data, context=self.get_serializer_context())
 
 
 class ModelViewSet(BaseViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin,
@@ -56,16 +65,17 @@ class DeviceGroupViewSet(ModelViewSet):
     def get_queryset(self) -> Any:
         return models.DeviceGroup.objects.annotate(
             device_count=Count("devices", distinct=True),
-            enrollee_count=Count("enrollees", distinct=True))
+            enrollee_count=Count("enrollees", distinct=True)).order_by("name", "pk")
 
     @action(detail=True, methods=["get"])
     def members(self, request: Any, id: str | None = None) -> Response:
         group = self.get_object()
         return _ok({
             "devices": [{"id": str(d.uuid), "serial_number": d.serial_number, "name": d.name}
-                        for d in group.devices.all()],
+                        for d in owners.peers(group.devices.all(), group)],
             "enrollees": [{"id": str(e.uuid), "device_pin": e.device_pin,
-                           "display_name": e.display_name} for e in group.enrollees.all()],
+                           "display_name": e.display_name}
+                          for e in owners.peers(group.enrollees.all(), group)],
         })
 
     def _change(self, request: Any, relation: str, model: Any, add: bool) -> Response:
@@ -73,7 +83,7 @@ class DeviceGroupViewSet(ModelViewSet):
         ids = request.data.get("ids") or []
         if not isinstance(ids, list):
             raise serializers.ValidationError({"ids": "expected a list of ids"})
-        objects = list(model.objects.filter(uuid__in=ids))
+        objects = list(owners.peers(model.objects.filter(uuid__in=ids), group))
         manager = getattr(group, relation)
         (manager.add if add else manager.remove)(*objects)
         return _ok({"changed": len(objects)})
@@ -131,6 +141,13 @@ class DeviceViewSet(ModelViewSet):
         approve = data.pop("approve", True)
         groups = data.pop("groups", [])
         serial = data.pop("serial_number")
+        if owners.enabled():
+            known = owners.device_owner(serial)
+            if known is not None and known != data["owner_key"]:
+                raise serializers.ValidationError(
+                    {"serial_number": ["this device belongs to another owner"]
+                     if self.owner is owners.ALL_OWNERS
+                     else ["this serial number cannot be registered"]})
         device = services.register_device(
             serial, status="active" if approve else "pending_approval", by=self.actor, **data)
         if groups:
@@ -208,7 +225,7 @@ class DeviceViewSet(ModelViewSet):
     @extend_schema(request=s.SendCommandSerializer, responses=s.DeviceCommandSerializer)
     @action(detail=True, methods=["post"], url_path="send-command")
     def send_command(self, request: Any, id: str | None = None) -> Response:
-        serializer = s.SendCommandSerializer(data=request.data)
+        serializer = self.read(s.SendCommandSerializer, request)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         return _command_response(services.queue_command(
@@ -316,7 +333,7 @@ class ConsentRecordViewSet(BaseViewSet, mixins.ListModelMixin, mixins.RetrieveMo
 
     @action(detail=False, methods=["post"])
     def withdraw(self, request: Any) -> Response:
-        serializer = s.WithdrawConsentSerializer(data=request.data)
+        serializer = self.read(s.WithdrawConsentSerializer, request)
         serializer.is_valid(raise_exception=True)
         records = services.withdraw_consent(serializer.validated_data["enrollee"],
                                             by=self.actor,
@@ -359,7 +376,7 @@ class FingerprintTemplateViewSet(BaseViewSet, mixins.ListModelMixin,
     def import_template(self, request: Any) -> Response:
         from ..constants import TemplateSource
 
-        serializer = s.TemplateImportSerializer(data=request.data)
+        serializer = self.read(s.TemplateImportSerializer, request)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
         template, changed = services.store_template(
@@ -408,7 +425,8 @@ class EnrollmentAgentViewSet(ModelViewSet):
         agent, key = services.create_agent(
             serializer.validated_data["name"],
             algorithm_version=serializer.validated_data["algorithm_version"],
-            metadata=serializer.validated_data.get("metadata"), by=self.actor)
+            metadata=serializer.validated_data.get("metadata"), by=self.actor,
+            owner_key=serializer.validated_data.get("owner_key"))
         return _ok({**self.get_serializer(agent).data, "key": key,
                     "note": "Store this key now; it is not shown again."},
                    status.HTTP_201_CREATED)
@@ -488,13 +506,13 @@ class PunchViewSet(ReadOnlyViewSet):
         except ValueError:
             raise serializers.ValidationError({"after": "must be an integer"}) from None
         qs = self.filter_queryset(self.get_queryset()).filter(pk__gt=after).order_by("pk")[:limit]
-        items = s.PunchSerializer(qs, many=True).data
+        items = s.PunchSerializer(qs, many=True, context=self.get_serializer_context()).data
         cursor = items[-1]["sequence"] if items else after
         return _ok({"results": items, "next_after": cursor})
 
     @action(detail=False, methods=["post"], url_path="manual")
     def create_manual(self, request: Any) -> Response:
-        serializer = s.ManualPunchSerializer(data=request.data)
+        serializer = self.read(s.ManualPunchSerializer, request)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
         punch = services.create_manual_punch(d["enrollee"], d["punched_at"],
@@ -504,11 +522,11 @@ class PunchViewSet(ReadOnlyViewSet):
 
     @action(detail=False, methods=["post"], url_path="import")
     def import_punches(self, request: Any) -> Response:
-        serializer = s.PunchImportSerializer(data=request.data)
+        serializer = self.read(s.PunchImportSerializer, request)
         serializer.is_valid(raise_exception=True)
         result = services.import_punches(serializer.validated_data["rows"],
                                          source=serializer.validated_data["source"],
-                                         by=self.actor)
+                                         by=self.actor, owner_key=self.owner)
         return _ok({"created": result.created_count, "duplicates": result.duplicates,
                     "soft_duplicates": result.soft_duplicates,
                     "rejected": [{"pin": c.pin, "reason": r} for c, r in result.rejected]},
@@ -516,7 +534,7 @@ class PunchViewSet(ReadOnlyViewSet):
 
     @action(detail=True, methods=["post"])
     def adjust(self, request: Any, id: str | None = None) -> Response:
-        serializer = s.PunchAdjustmentSerializer(data=request.data)
+        serializer = self.read(s.PunchAdjustmentSerializer, request)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
         adjustment = services.adjust_punch(self.get_object(), action=d["action"],
@@ -554,12 +572,218 @@ class AttendanceDayViewSet(ReadOnlyViewSet):
 
     @action(detail=False, methods=["post"])
     def recompute(self, request: Any) -> Response:
-        serializer = s.RecomputeSerializer(data=request.data)
+        serializer = self.read(s.RecomputeSerializer, request)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
         ids = [e.pk for e in d["enrollees"]] if d.get("enrollees") else None
+        body: dict[str, Any] = {}
+        if self.owner is not owners.ALL_OWNERS or not owners.enabled():
+            key = self.owner if owners.enabled() else None
+            locked = LockBook().locked_dates(key, d["start"], d["end"])
+            if len(locked) == (d["end"] - d["start"]).days + 1:
+                raise PeriodLocked("every date in the range is in a locked period")
+            if locked:
+                body["locked_dates"] = [day.isoformat() for day in locked]
+        if ids is None and self.owner is not owners.ALL_OWNERS:
+            ids = list(owners.scope(models.Enrollee.objects.all(), self.owner)
+                       .values_list("pk", flat=True))
         count = services.recompute(start=d["start"], end=d["end"], enrollee_ids=ids)
-        return _ok({"days_computed": count})
+        return _ok({"days_computed": count, **body})
+
+
+class AttendanceAdjustmentViewSet(BaseViewSet, mixins.ListModelMixin,
+                                  mixins.RetrieveModelMixin, mixins.CreateModelMixin):
+    """Requests to change attendance. ``APPROVAL_BACKEND`` decides who may approve, reject and
+    cancel."""
+
+    serializer_class = s.AttendanceAdjustmentSerializer
+    action_serializers = dict.fromkeys(("approve", "reject", "cancel"), s.DecisionSerializer)
+    filter_spec = {
+        "enrollee": ("enrollee__uuid", "uuid"),
+        "employee": ("enrollee__employee_id", "str"),
+        "group": ("enrollee__groups__uuid", "uuid"),
+        "status": ("status", "str"),
+        "adjustment_type": ("adjustment_type", "str"),
+        "source": ("source", "str"),
+        "import": ("import_batch__uuid", "uuid"),
+        "from": ("end_date__gte", "date"),
+        "to": ("start_date__lte", "date"),
+    }
+
+    def get_queryset(self) -> Any:
+        return models.AttendanceAdjustment.objects.select_related(
+            "enrollee__employee", "import_batch").order_by("-start_date", "-id")
+
+    def _decide(self, request: Any, func: Any) -> Response:
+        serializer = s.DecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        adjustment = func(self.get_object(), by=self.actor,
+                          note=serializer.validated_data["note"])
+        return _ok(s.AttendanceAdjustmentSerializer(
+            adjustment, context=self.get_serializer_context()).data)
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request: Any, id: str | None = None) -> Response:
+        return self._decide(request, services.approve)
+
+    @action(detail=True, methods=["post"])
+    def reject(self, request: Any, id: str | None = None) -> Response:
+        return self._decide(request, services.reject)
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request: Any, id: str | None = None) -> Response:
+        return self._decide(request, services.cancel)
+
+
+class AttendancePolicyViewSet(BaseViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                              mixins.CreateModelMixin, mixins.DestroyModelMixin):
+    """Policy versions. Posting the same scope and target again creates the next version."""
+
+    serializer_class = s.AttendancePolicySerializer
+    action_permissions = {"create": (f"{P}.add_attendancepolicy",),
+                          "destroy": (f"{P}.delete_attendancepolicy",)}
+    filter_spec = {"scope": ("scope", "str"), "target": ("target", "str")}
+
+    def get_queryset(self) -> Any:
+        return models.AttendancePolicy.objects.order_by("scope", "target", "-version", "id")
+
+    def perform_destroy(self, instance: Any) -> None:
+        services.delete_policy(instance, by=self.actor)
+
+
+class AttendancePeriodViewSet(BaseViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                              mixins.CreateModelMixin):
+    """Creating a period locks it."""
+
+    serializer_class = s.AttendancePeriodSerializer
+    action_serializers = {"lock": s.DecisionSerializer, "unlock": s.UnlockSerializer}
+    action_permissions = {"create": (f"{P}.lock_attendanceperiod",),
+                          "lock": (f"{P}.lock_attendanceperiod",),
+                          "unlock": (f"{P}.unlock_attendanceperiod",)}
+    filter_spec = {"status": ("status", "str"), "from": ("end_date__gte", "date"),
+                   "to": ("start_date__lte", "date")}
+
+    def get_queryset(self) -> Any:
+        return models.AttendancePeriod.objects.order_by("-start_date", "-id")
+
+    def _render(self, period: Any) -> Response:
+        return _ok(s.AttendancePeriodSerializer(
+            period, context=self.get_serializer_context()).data)
+
+    @action(detail=True, methods=["post"])
+    def lock(self, request: Any, id: str | None = None) -> Response:
+        serializer = s.DecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return self._render(services.relock_period(self.get_object(), by=self.actor,
+                                                   **serializer.validated_data))
+
+    @action(detail=True, methods=["post"])
+    def unlock(self, request: Any, id: str | None = None) -> Response:
+        serializer = s.UnlockSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return self._render(services.unlock_period(self.get_object(), by=self.actor,
+                                                   **serializer.validated_data))
+
+
+def _file(content: bytes, content_type: str, name: str) -> HttpResponse:
+    response = HttpResponse(content, content_type=content_type)
+    response["Content-Disposition"] = f'attachment; filename="{name}"'
+    return response
+
+
+class AttendanceImportViewSet(BaseViewSet, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                              mixins.CreateModelMixin):
+    """Upload (preview), then commit. ``output=csv|xlsx`` selects the format of downloads."""
+
+    serializer_class = s.AttendanceImportSerializer
+    action_serializers = {"list": s.AttendanceImportListSerializer}
+    parser_classes = [MultiPartParser]
+    action_permissions = dict.fromkeys(("create", "commit", "discard", "template", "errors"),
+                                       (f"{P}.import_attendance",))
+    filter_spec = {"kind": ("kind", "str"), "status": ("status", "str")}
+
+    def get_parsers(self) -> list[Any]:
+        # commit and discard have no body, or any body
+        parsers: list[Any] = super().get_parsers()
+        return parsers if self.action_map.get("post") == "create" else [*parsers, JSONParser()]
+
+    def get_queryset(self) -> Any:
+        return models.AttendanceImport.objects.order_by("-created_at", "-id")
+
+    @extend_schema(parameters=[OpenApiParameter("kind", str, OpenApiParameter.QUERY),
+                               OpenApiParameter("output", str, OpenApiParameter.QUERY)])
+    @action(detail=False, methods=["get"])
+    def template(self, request: Any) -> HttpResponse:
+        kind = request.query_params.get("kind", "adjustments")
+        output = request.query_params.get("output", "csv")
+        content, content_type = services.import_template(kind, output)
+        return _file(content, content_type, f"{kind}-template.{output}")
+
+    @extend_schema(parameters=[OpenApiParameter("output", str, OpenApiParameter.QUERY)])
+    @action(detail=True, methods=["get"])
+    def errors(self, request: Any, id: str | None = None) -> HttpResponse:
+        batch = self.get_object()
+        output = request.query_params.get("output", "csv")
+        content, content_type = services.import_errors(batch, output)
+        return _file(content, content_type, f"{batch.kind}-errors.{output}")
+
+    @action(detail=True, methods=["post"])
+    def commit(self, request: Any, id: str | None = None) -> Response:
+        created = services.commit_import(self.get_object(), by=self.actor)
+        return _ok({"created": len(created), "status": "pending"}, status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"])
+    def discard(self, request: Any, id: str | None = None) -> Response:
+        return _ok(self.get_serializer(services.discard_import(self.get_object(),
+                                                               by=self.actor)).data)
+
+
+class AttendanceSummaryView(ConfigurableViewSetMixin, APIView):
+    """Totals per person. ``output=json`` (default), ``csv`` or ``xlsx``."""
+
+    basename = "attendance_summary"
+    action = "list"
+    action_permissions = {"list": (f"{P}.view_attendanceday",)}
+
+    @extend_schema(parameters=[
+        OpenApiParameter("from", date, OpenApiParameter.QUERY),
+        OpenApiParameter("to", date, OpenApiParameter.QUERY),
+        OpenApiParameter("enrollee", str, OpenApiParameter.QUERY),
+        OpenApiParameter("group", str, OpenApiParameter.QUERY),
+        OpenApiParameter("output", str, OpenApiParameter.QUERY),
+    ])
+    def get(self, request: Any) -> Any:
+        params = request.query_params
+        start, end = _date_range(params)
+        people: Any = None
+        if params.get("enrollee") or params.get("group"):
+            people = owners.scope(models.Enrollee.objects.all(), self.owner)
+            people = apply_filters(people, {"enrollee": ("uuid__in", "uuid"),
+                                            "group": ("groups__uuid", "uuid")}, params)
+        rows = services.summary(people, start, end, owner_key=self.owner)
+        output = params.get("output") or "json"
+        name = f"attendance-{start.isoformat()}-{end.isoformat()}.{output}"
+        if output == "csv":
+            return _file(services.summary_csv(rows), CSV_TYPE, name)
+        if output == "xlsx":
+            return _file(services.summary_xlsx(rows), XLSX_TYPE, name)
+        if output != "json":
+            raise serializers.ValidationError({"output": ["use json, csv or xlsx"]})
+        return _ok({"start_date": start.isoformat(), "end_date": end.isoformat(),
+                    "results": rows})
+
+
+def _date_range(params: Any) -> tuple[date, date]:
+    try:
+        start = parse_date(params.get("from") or "")
+        end = parse_date(params.get("to") or "")
+    except ValueError:
+        start = end = None
+    if not start or not end or end < start:
+        raise serializers.ValidationError({"from": "from/to dates are required"})
+    if (end - start).days > 366:
+        raise serializers.ValidationError({"to": "range is limited to 366 days"})
+    return start, end
 
 
 # --------------------------------------------------------------------------- calendar
@@ -614,24 +838,18 @@ class CalendarView(ConfigurableViewSetMixin, APIView):
         OpenApiParameter("to", date, OpenApiParameter.QUERY),
     ])
     def get(self, request: Any) -> Response:
+        from ..calendar.days import resolve_days
         from ..calendar.providers import get_calendar_provider, get_schedule_provider
-        from ..utils.timeutils import daterange
 
-        enrollee = get_object_or_404(models.Enrollee, uuid=request.query_params.get("enrollee"))
-        start = parse_date(request.query_params.get("from") or "")
-        end = parse_date(request.query_params.get("to") or "")
-        if not start or not end or end < start:
-            raise serializers.ValidationError({"from": "from/to dates are required"})
-        if (end - start).days > 366:
-            raise serializers.ValidationError({"to": "range is limited to 366 days"})
-        days = get_calendar_provider().get_range(enrollee, start, end)[enrollee.pk]
-        schedules = get_schedule_provider()
+        people = owners.scope(models.Enrollee.objects.all(), self.owner)
+        enrollee = get_object_or_404(people, uuid=request.query_params.get("enrollee"))
+        start, end = _date_range(request.query_params)
+        days = resolve_days(get_calendar_provider(), get_schedule_provider(), enrollee, start,
+                            end)
         return _ok({
             "enrollee": str(enrollee.uuid),
-            "days": [{**days[d].to_dict(),
-                      "expected_shift": (lambda sh: sh.to_dict() if sh else None)(
-                          schedules.get_expected_shift(enrollee, d))}
-                     for d in daterange(start, end)],
+            "days": [{**info.to_dict(), "expected_shift": shift.to_dict() if shift else None}
+                     for info, shift in days.values()],
         })
 
 
@@ -643,7 +861,7 @@ class HealthView(ConfigurableViewSetMixin, APIView):
     action = "list"
 
     def get(self, request: Any) -> Response:
-        return _ok(services.health_summary())
+        return _ok(services.health_summary(owner_key=self.owner))
 
 
 # --------------------------------------------------------------------------- webhooks

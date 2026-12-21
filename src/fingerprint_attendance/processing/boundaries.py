@@ -22,9 +22,29 @@ def _local_midnight(day: date, zone: ZoneInfo) -> datetime:
     return datetime.combine(day, time(0, 0), tzinfo=zone)
 
 
+def site_zone(enrollee: Any, default: ZoneInfo) -> Any:
+    """``ATTENDANCE_ZONE_RESOLVER = "site"``: the timezone of the person's device group (the
+    first by name that has one), else the default."""
+    return (enrollee.groups.exclude(timezone="").order_by("name")
+            .values_list("timezone", flat=True).first()) or default
+
+
 class BaseDayBoundary:
     def __init__(self, zone: ZoneInfo | None = None) -> None:
         self.zone = zone or attendance_zone()
+        self._fixed_zone = zone is not None
+        self._zones: dict[Any, ZoneInfo] = {}
+
+    def zone_for(self, enrollee: Any = None) -> ZoneInfo:
+        """The timezone this person's days are computed in (``ATTENDANCE_ZONE_RESOLVER``)."""
+        if enrollee is None or getattr(self, "_fixed_zone", True) or \
+                not settings.ATTENDANCE_ZONE_RESOLVER:
+            return self.zone
+        if enrollee.pk not in self._zones:
+            zone = settings.import_("ATTENDANCE_ZONE_RESOLVER")(enrollee, self.zone)
+            self._zones[enrollee.pk] = (get_zone(zone) if isinstance(zone, str)
+                                        else zone or self.zone)
+        return self._zones[enrollee.pk]
 
     def work_date(self, instant: datetime, enrollee: Any = None) -> date:
         raise NotImplementedError
@@ -37,11 +57,12 @@ class CalendarDayBoundary(BaseDayBoundary):
     """Local midnight to midnight."""
 
     def work_date(self, instant: datetime, enrollee: Any = None) -> date:
-        return instant.astimezone(self.zone).date()
+        return instant.astimezone(self.zone_for(enrollee)).date()
 
     def window(self, work_date: date, enrollee: Any = None) -> tuple[datetime, datetime]:
-        return (_local_midnight(work_date, self.zone),
-                _local_midnight(work_date + timedelta(days=1), self.zone))
+        zone = self.zone_for(enrollee)
+        return (_local_midnight(work_date, zone),
+                _local_midnight(work_date + timedelta(days=1), zone))
 
 
 class OffsetDayBoundary(BaseDayBoundary):
@@ -55,12 +76,13 @@ class OffsetDayBoundary(BaseDayBoundary):
                                 seconds=self.start.second)
 
     def work_date(self, instant: datetime, enrollee: Any = None) -> date:
-        local = instant.astimezone(self.zone).replace(tzinfo=None)
+        local = instant.astimezone(self.zone_for(enrollee)).replace(tzinfo=None)
         return (local - self.offset).date()
 
     def window(self, work_date: date, enrollee: Any = None) -> tuple[datetime, datetime]:
-        start = datetime.combine(work_date, self.start, tzinfo=self.zone)
-        end = datetime.combine(work_date + timedelta(days=1), self.start, tzinfo=self.zone)
+        zone = self.zone_for(enrollee)
+        start = datetime.combine(work_date, self.start, tzinfo=zone)
+        end = datetime.combine(work_date + timedelta(days=1), self.start, tzinfo=zone)
         return start, end
 
 
@@ -88,19 +110,25 @@ class ShiftAwareDayBoundary(BaseDayBoundary):
         shift = self._shift(enrollee, day)
         if shift is None or not shift.crosses_midnight:
             return None
-        return shift.end_datetime(day, self.zone) + self.margin
+        return shift.end_datetime(day, self.zone_for(enrollee)) + self.margin
+
+    def preload(self, enrollee: Any, start: date, end: date) -> None:
+        """Load the shifts of a range at once (the processor calls this before a range)."""
+        for day, shift in self.schedules.get_range(enrollee, start, end).items():
+            self._cache[(enrollee.pk, day)] = shift
 
     def window(self, work_date: date, enrollee: Any = None) -> tuple[datetime, datetime]:
-        start = _local_midnight(work_date, self.zone)
+        zone = self.zone_for(enrollee)
+        start = _local_midnight(work_date, zone)
         prev_end = self._overnight_end(enrollee, work_date - timedelta(days=1))
         if prev_end is not None and prev_end > start:
             start = prev_end
         end = self._overnight_end(enrollee, work_date) or _local_midnight(
-            work_date + timedelta(days=1), self.zone)
+            work_date + timedelta(days=1), zone)
         return start, end
 
     def work_date(self, instant: datetime, enrollee: Any = None) -> date:
-        local_date = instant.astimezone(self.zone).date()
+        local_date = instant.astimezone(self.zone_for(enrollee)).date()
         prev_end = self._overnight_end(enrollee, local_date - timedelta(days=1))
         if prev_end is not None and instant < prev_end:
             return local_date - timedelta(days=1)

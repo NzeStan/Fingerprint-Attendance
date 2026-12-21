@@ -42,7 +42,7 @@ ROOT_URLCONF = "config.urls"
 ASGI_APPLICATION = "config.asgi.application"
 WSGI_APPLICATION = "config.wsgi.application"
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3",
-                         "NAME": BASE_DIR / "db.sqlite3"}}
+                         "NAME": os.environ.get("EXAMPLE_DB", BASE_DIR / "db.sqlite3")}}
 STATIC_URL = "static/"
 TEMPLATES = [{
     "BACKEND": "django.template.backends.django.DjangoTemplates",
@@ -82,6 +82,11 @@ FINGERPRINT_ATTENDANCE = {
     # Celery when a broker is running; inline tasks for the zero-infrastructure demo
     "TASK_BACKEND": "celery" if USE_CELERY else "sync",
     "REALTIME_BACKEND": "channels",
+    # two companies in one installation, each sees only its own records
+    "OWNER_RESOLVER": "hr.owners.CompanyResolver",
+    "ABSENCE_PROVIDER": "hr.attendance.LeaveProvider",
+    "APPROVAL_BACKEND": "hr.attendance.FourEyesBackend",
+    "ATTENDANCE_ZONE_RESOLVER": "site",  # device groups may have their own timezone
     "ATTENDANCE_PROCESSOR": "hr.processing.OvertimeProcessor",
     "DAY_BOUNDARY_RESOLVER": "shift_aware",
     "DEFAULT_SCHEDULE": {"start": "08:00", "end": "17:00", "grace_in_minutes": 10,

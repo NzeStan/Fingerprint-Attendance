@@ -19,7 +19,7 @@ from typing import Any
 from django.db import transaction
 from django.dispatch import Signal
 
-from . import signals
+from . import owners, signals
 from .conf import settings
 from .utils.logging import get_logger
 
@@ -51,6 +51,8 @@ def emit(event: str, payload: dict[str, Any] | None = None, *, sender: Any = Non
     if event not in EVENTS:
         raise KeyError(f"Unknown event {event!r}; register it with register_event()")
     body = dict(payload or {})
+    if owners.enabled() and "owner_key" not in body:
+        body["owner_key"] = owners.event_owner(signal_kwargs)
 
     def dispatch() -> None:
         _dispatch(event, body, sender=sender, signal_kwargs=signal_kwargs)

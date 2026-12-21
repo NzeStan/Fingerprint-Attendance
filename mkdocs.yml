@@ -6,6 +6,9 @@ repo_url: https://github.com/NzeStan/Fingerprint-Attendance
 repo_name: NzeStan/Fingerprint-Attendance
 edit_uri: edit/main/docs/
 strict: true
+# working papers kept in the repository, not published
+exclude_docs: |
+  audit-*.md
 
 theme:
   name: material
@@ -43,6 +46,10 @@ nav:
       - Enrollment & desktop agent: agent.md
       - Offline operation & catch-up: offline.md
       - Calendar, holidays & schedules: calendar.md
+      - Policies, credit & overtime: policies.md
+      - Adjustments, approval & import: adjustments.md
+      - Summary & period locks: periods.md
+      - Several owners (multi-tenant): owners.md
       - REST API: api.md
       - Signals, hooks, webhooks, realtime: events.md
       - Extending: extending.md
