@@ -18,7 +18,8 @@ def resolve_exception_handler() -> Any:
     path = settings.API_EXCEPTION_HANDLER
     if path is not None:
         return import_object(path, setting="API_EXCEPTION_HANDLER")
-    drf_handler = api_settings.EXCEPTION_HANDLER
+    # typed as Any: older djangorestframework-stubs do not declare it callable
+    drf_handler: Any = api_settings.EXCEPTION_HANDLER
 
     def handler(exc: Exception, context: dict[str, Any]) -> Any:
         from rest_framework.exceptions import APIException
@@ -29,7 +30,7 @@ def resolve_exception_handler() -> Any:
             converted = APIException(detail=exc.message, code=exc.code)
             converted.status_code = exc.status_code
             exc = converted
-        return drf_handler(exc, context)  # type: ignore[operator]
+        return drf_handler(exc, context)
 
     return handler
 
